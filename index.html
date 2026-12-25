@@ -1,44 +1,1795 @@
-
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
-  <title>VR Air Drawing → 3D</title>
-  <link rel="stylesheet" href="./styles.css" />
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>VR Air Drawing → Realistic 3D Object Creation</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: rgba(16, 21, 30, 0.88);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #eef2f7;
+      --muted: #93a1b5;
+      --accent: #4cc9f0;
+      --accent-2: #7b61ff;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+
+    #canvas-container {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+
+    .hud-top {
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      right: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      pointer-events: none;
+      z-index: 20;
+    }
+
+    .panel {
+      pointer-events: auto;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      border-radius: 14px;
+      padding: 12px 14px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      box-shadow: 0 0 12px var(--accent);
+    }
+
+    .brand h1 {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+
+    .brand small {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .palette {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .swatch {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 2px solid transparent;
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.14s ease;
+    }
+
+    .swatch.active {
+      border-color: #ffffff;
+      transform: scale(1.15);
+    }
+
+    .slider-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      padding: 0 6px;
+    }
+
+    input[type="range"] {
+      width: 96px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    button {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.15);
+      border-color: rgba(255, 255, 255, 0.25);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: linear-gradient(135deg, rgba(76, 201, 240, 0.28), rgba(123, 97, 255, 0.28));
+      border-color: rgba(76, 201, 240, 0.55);
+    }
+
+    button.vr-btn {
+      background: linear-gradient(135deg, #2563eb, #7c3aed);
+      border-color: rgba(255, 255, 255, 0.25);
+      font-weight: 600;
+    }
+
+    .hud-bottom {
+      position: fixed;
+      left: 14px;
+      right: 14px;
+      bottom: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 12px;
+      pointer-events: none;
+      z-index: 20;
+    }
+
+    .stages-panel {
+      width: min(560px, 100%);
+    }
+
+    .stage-list {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .stage-pill {
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 11px;
+    }
+
+    .stage-pill .num {
+      font-weight: 700;
+      color: var(--muted);
+      display: block;
+      margin-bottom: 2px;
+    }
+
+    .stage-pill .lbl {
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .stage-pill.active {
+      border-color: var(--accent);
+      background: rgba(76, 201, 240, 0.14);
+    }
+
+    .stage-pill.active .num,
+    .stage-pill.active .lbl {
+      color: #ffffff;
+    }
+
+    .stage-pill.done {
+      border-color: rgba(52, 211, 153, 0.45);
+      background: rgba(52, 211, 153, 0.12);
+    }
+
+    .stage-pill.done .num {
+      color: var(--ok);
+    }
+
+    .stage-pill.error {
+      border-color: rgba(248, 113, 113, 0.6);
+      background: rgba(248, 113, 113, 0.14);
+    }
+
+    .stage-pill.error .num {
+      color: var(--err);
+    }
+
+    .status-line {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      gap: 10px;
+    }
+
+    .status-msg {
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .progress-bar {
+      width: 100%;
+      height: 5px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+      margin-top: 8px;
+    }
+
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--ok));
+      transition: width 0.2s ease;
+    }
+
+    .telemetry-panel {
+      width: 320px;
+      max-height: 180px;
+      overflow-y: auto;
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--muted);
+    }
+
+    .telemetry-panel strong {
+      color: var(--text);
+    }
+
+    .log-err { color: var(--err); }
+    .log-ok { color: var(--ok); }
+    .log-warn { color: var(--warn); }
+
+    /* Modal for API credentials */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 7, 11, 0.72);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal {
+      width: min(460px, 100%);
+      background: #121824;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+    }
+
+    .modal h2 {
+      font-size: 16px;
+      margin-bottom: 6px;
+    }
+
+    .modal p {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+      margin-bottom: 12px;
+    }
+
+    .field {
+      margin-bottom: 12px;
+    }
+
+    .field label {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+
+    .field input, .field select {
+      width: 100%;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 9px 10px;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .field input:focus, .field select:focus {
+      border-color: var(--accent);
+    }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    @media (max-width: 900px) {
+      .telemetry-panel { display: none; }
+      .hud-top { flex-direction: column; align-items: stretch; }
+    }
+  </style>
 
   <script type="importmap">
-  {
-    "imports": {
-      "three": "https://unpkg.com/three@0.180.0/build/three.module.js",
-      "three/addons/": "https://unpkg.com/three@0.180.0/examples/jsm/",
-      "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
     }
-  }
   </script>
 </head>
 <body>
-  <div id="hud">
-    <strong>VR Air Drawing → 3D</strong>
-    <span id="status">Connecting to AI director…</span>
+  <div id="canvas-container"></div>
+
+  <div class="hud-top">
+    <div class="panel brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>VR Air Drawing → 3D Object Engine</h1>
+        <small>Draw freely in 3D space. Press <strong>Side Trigger (Grip)</strong> in VR to transform.</small>
+      </div>
+    </div>
+
+    <div class="panel toolbar">
+      <div class="palette" id="palette"></div>
+      <div class="slider-wrap">
+        <span>Brush</span>
+        <input id="brush-size" type="range" min="0.006" max="0.06" step="0.002" value="0.018" />
+        <span id="brush-val">1.8cm</span>
+      </div>
+      <button id="btn-undo" title="Undo last stroke">Undo</button>
+      <button id="btn-clear" title="Clear drawing & generated object">Clear</button>
+      <button id="btn-settings" title="Configure Gemini 4 Live credentials">Gemini 4 Live Key</button>
+      <button id="btn-transform" class="primary" title="Desktop fallback for VR Side Trigger">Side Trigger (Transform)</button>
+      <button id="btn-export" disabled title="Export generated 3D object as GLB">Export GLB</button>
+      <button id="btn-vr" class="vr-btn">Enter VR</button>
+    </div>
   </div>
 
-  <div id="desktop-toolbar">
-    <div id="colors"></div>
-    <label class="slider-label">
-      Brush
-      <input id="brush-size" type="range" min="0.003" max="0.04" step="0.001" value="0.012" />
-    </label>
-    <button id="undo-btn">Undo</button>
-    <button id="clear-btn">Clear</button>
-    <button id="transform-btn">Transform</button>
+  <div class="hud-bottom">
+    <div class="panel stages-panel">
+      <div class="status-line">
+        <span class="status-msg" id="status-msg">Idle — Draw with Trigger (VR) or Shift+Drag / Left-Drag (Desktop).</span>
+        <span id="status-pct">0%</span>
+      </div>
+      <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+      <div class="stage-list">
+        <div class="stage-pill" data-stage="1"><span class="num">Stage 1</span><span class="lbl">Recognition</span></div>
+        <div class="stage-pill" data-stage="2"><span class="num">Stage 2</span><span class="lbl">Reconstruct</span></div>
+        <div class="stage-pill" data-stage="3"><span class="num">Stage 3</span><span class="lbl">Refinement</span></div>
+        <div class="stage-pill" data-stage="4"><span class="num">Stage 4</span><span class="lbl">Physics</span></div>
+        <div class="stage-pill" data-stage="5"><span class="num">Stage 5</span><span class="lbl">Rig & Anim</span></div>
+      </div>
+    </div>
+
+    <div class="panel telemetry-panel" id="telemetry-log">
+      <strong>Pipeline Diagnostics</strong>
+      <div>Waiting for 3D air drawing input...</div>
+    </div>
   </div>
 
-  <div id="help">
-    Hold trigger / left mouse to draw. Press grip / squeeze, `T`, or Transform
-    to start the AI-directed reconstruction.
+  <!-- Credentials / Engine Mode Modal -->
+  <div class="modal-backdrop" id="settings-modal">
+    <div class="modal">
+      <h2>Gemini 4 Live Configuration</h2>
+      <p>
+        Credentials are stored only in your browser's <code>sessionStorage</code> / <code>localStorage</code> and never hardcoded in source files.
+        Connects directly to <code>models/gemini-4-live</code> over the Gemini Live WebSocket API.
+      </p>
+      <div class="field">
+        <label for="auth-type">Authentication Method</label>
+        <select id="auth-type">
+          <option value="apiKey">Google AI Studio API Key (?key=...)</option>
+          <option value="ephemeral">Ephemeral Access Token (?access_token=...)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="api-secret">API Key or Ephemeral Token</label>
+        <input id="api-secret" type="password" placeholder="Paste your key or ephemeral token..." autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="recon-mode">Execution Mode</label>
+        <select id="recon-mode">
+          <option value="gemini4-live">Gemini 4 Live AI + Expert Engines (Recommended)</option>
+          <option value="local-geometric">Local Geometric Reconstruction Only (Offline / No AI)</option>
+        </select>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-clear-secret">Forget Key</button>
+        <button id="btn-close-modal">Cancel</button>
+        <button id="btn-save-modal" class="primary">Save Settings</button>
+      </div>
+    </div>
   </div>
 
-  <script type="module" src="./src/main.js"></script>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+    import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+    import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+
+    import { TransformationVFX } from './vfx.js';
+    import { RecognitionEngine } from './recognition.js';
+    import { ReconstructionEngine } from './reconstruction.js';
+    import { RefiningEngine } from './refining.js';
+    import { PhysicsEngine } from './physics.js';
+    import { RiggingEngine } from './rig.js';
+
+    // -------------------------------------------------------------------------
+    // Constants & Palette
+    // -------------------------------------------------------------------------
+    const PALETTE = [
+      '#f8fafc', // Chalk White
+      '#ef4444', // Crimson
+      '#f97316', // Amber
+      '#eab308', // Gold
+      '#22c55e', // Emerald
+      '#06b6d4', // Cyan
+      '#3b82f6', // Cobalt
+      '#8b5cf6', // Violet
+      '#92400e', // Bark / Earth
+      '#334155'  // Slate Metal
+    ];
+
+    const STORAGE_KEY_SECRET = 'vr_air_draw_gemini_secret_v1';
+    const STORAGE_KEY_AUTH_TYPE = 'vr_air_draw_auth_type_v1';
+    const STORAGE_KEY_MODE = 'vr_air_draw_mode_v1';
+
+    // -------------------------------------------------------------------------
+    // Gemini 4 Live WebSocket Client (BidiGenerateContent)
+    // -------------------------------------------------------------------------
+    class Gemini4LiveClient {
+      constructor({ secret, authType = 'apiKey' }) {
+        this.secret = secret;
+        this.authType = authType;
+        this.ws = null;
+        this.setupDone = false;
+        this.audioCtx = null;
+        this.nextAudioTime = 0;
+        this.activeTurnTranscript = '';
+        this.toolExecutors = new Map();
+      }
+
+      getWebSocketUrl() {
+        const clean = (this.secret || '').trim();
+        if (!clean) {
+          throw new Error('Gemini 4 Live credential is missing. Open "Gemini 4 Live Key" to configure it.');
+        }
+        if (this.authType === 'ephemeral') {
+          return `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=${encodeURIComponent(clean)}`;
+        }
+        return `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(clean)}`;
+      }
+
+      async connect(toolDeclarations, systemInstructionText, onTranscript) {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN && this.setupDone) {
+          return;
+        }
+        const url = this.getWebSocketUrl();
+
+        return new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            reject(new Error('Gemini 4 Live connection timed out after 15 seconds.'));
+          }, 15000);
+
+          this.ws = new WebSocket(url);
+
+          this.ws.onopen = () => {
+            // gemini-4-live setup:
+            // - responseModalities must be ["AUDIO"] (Live API rejects TEXT-only on gemini-4-live)
+            // - outputAudioTranscription enabled to inspect spoken reasoning
+            // - MINIMAL / omitted thinkingConfig keeps tool calling deterministic
+            const setupMessage = {
+              setup: {
+                model: 'models/gemini-4-live',
+                generationConfig: {
+                  responseModalities: ['AUDIO'],
+                  temperature: 0.25,
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: 'Kore' }
+                    }
+                  }
+                },
+                outputAudioTranscription: {},
+                systemInstruction: {
+                  parts: [{ text: systemInstructionText }]
+                },
+                tools: [{
+                  functionDeclarations: toolDeclarations
+                }]
+              }
+            };
+            this.ws.send(JSON.stringify(setupMessage));
+          };
+
+          this.ws.onerror = () => {
+            clearTimeout(timeout);
+            reject(new Error('WebSocket error connecting to Gemini 4 Live API. Verify key/network.'));
+          };
+
+          this.ws.onclose = (ev) => {
+            this.setupDone = false;
+            if (ev.code !== 1000 && !this._settledConnect) {
+              clearTimeout(timeout);
+              reject(new Error(`Gemini 4 Live WebSocket closed (${ev.code}): ${ev.reason || 'Authentication or setup rejected'}`));
+            }
+          };
+
+          this.ws.onmessage = async (event) => {
+            let msg;
+            try {
+              const raw = event.data instanceof Blob ? await event.data.text() : event.data;
+              msg = JSON.parse(raw);
+            } catch (err) {
+              return;
+            }
+
+            if (msg.setupComplete && !this._settledConnect) {
+              this._settledConnect = true;
+              this.setupDone = true;
+              clearTimeout(timeout);
+              resolve();
+              return;
+            }
+
+            if (msg.serverContent) {
+              const sc = msg.serverContent;
+              if (sc.outputTranscription?.text) {
+                this.activeTurnTranscript += sc.outputTranscription.text;
+                if (onTranscript) onTranscript(sc.outputTranscription.text);
+              }
+              if (sc.modelTurn?.parts) {
+                for (const part of sc.modelTurn.parts) {
+                  if (part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData?.data) {
+                    this._playPcm24k(part.inlineData.data);
+                  }
+                }
+              }
+              if (sc.turnComplete) {
+                this._handleTurnComplete();
+              }
+            }
+
+            if (msg.toolCall?.functionCalls) {
+              this._handleToolCalls(msg.toolCall.functionCalls);
+            }
+          };
+        });
+      }
+
+      _playPcm24k(base64Pcm) {
+        try {
+          if (!this.audioCtx) {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            this.audioCtx = new Ctx({ sampleRate: 24000 });
+          }
+          if (this.audioCtx.state === 'suspended') {
+            this.audioCtx.resume();
+          }
+          const bin = atob(base64Pcm);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const view = new DataView(bytes.buffer);
+          const numSamples = Math.floor(bytes.byteLength / 2);
+          const float32 = new Float32Array(numSamples);
+          for (let i = 0; i < numSamples; i++) {
+            float32[i] = view.getInt16(i * 2, true) / 32768;
+          }
+          const buffer = this.audioCtx.createBuffer(1, numSamples, 24000);
+          buffer.copyToChannel(float32, 0);
+          const src = this.audioCtx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(this.audioCtx.destination);
+          const now = this.audioCtx.currentTime;
+          if (this.nextAudioTime < now) this.nextAudioTime = now + 0.02;
+          src.start(this.nextAudioTime);
+          this.nextAudioTime += buffer.duration;
+        } catch {
+          // Non-fatal audio decode fallback
+        }
+      }
+
+      async invokeStageTool(expectedToolName, promptText, imageParts = [], timeoutMs = 45000) {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          throw new Error('Gemini 4 Live WebSocket is not open.');
+        }
+
+        this.activeTurnTranscript = '';
+        const parts = [...imageParts, { text: promptText }];
+
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this._pendingTool = null;
+            reject(new Error(`Gemini 4 Live timed out waiting for tool call "${expectedToolName}".`));
+          }, timeoutMs);
+
+          this._pendingTool = {
+            expectedToolName,
+            resolve: (result) => {
+              clearTimeout(timer);
+              resolve(result);
+            },
+            reject: (err) => {
+              clearTimeout(timer);
+              reject(err);
+            }
+          };
+
+          this.ws.send(JSON.stringify({
+            clientContent: {
+              turns: [{ role: 'user', parts }],
+              turnComplete: true
+            }
+          }));
+        });
+      }
+
+      _handleToolCalls(functionCalls) {
+        const responses = [];
+        for (const call of functionCalls) {
+          const accepted = {
+            id: call.id,
+            name: call.name,
+            response: { status: 'received', tool: call.name }
+          };
+          responses.push(accepted);
+
+          if (this._pendingTool && call.name === this._pendingTool.expectedToolName) {
+            const p = this._pendingTool;
+            this._pendingTool = null;
+            // Send acknowledgment back to keep session coherent across stages
+            this.ws.send(JSON.stringify({
+              toolResponse: {
+                functionResponses: responses
+              }
+            }));
+            p.resolve({
+              args: call.args || {},
+              transcript: this.activeTurnTranscript.trim()
+            });
+            return;
+          }
+        }
+
+        if (responses.length > 0 && this.ws?.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({
+            toolResponse: { functionResponses: responses }
+          }));
+        }
+      }
+
+      _handleTurnComplete() {
+        // If model finished speaking without calling the required structured tool,
+        // reject clearly rather than silently hallucinating success.
+        if (this._pendingTool) {
+          const p = this._pendingTool;
+          this._pendingTool = null;
+          p.reject(new Error(
+            `Gemini 4 Live completed its turn without invoking "${p.expectedToolName}". Transcript: "${this.activeTurnTranscript.trim().slice(0, 180)}"`
+          ));
+        }
+      }
+
+      close() {
+        if (this.ws) {
+          try {
+            this.ws.close(1000, 'Session finished');
+          } catch {}
+          this.ws = null;
+        }
+        this.setupDone = false;
+        this._settledConnect = false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Main Application State & Three.js + WebXR Setup
+    // -------------------------------------------------------------------------
+    const container = document.getElementById('canvas-container');
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.1;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.xr.enabled = true;
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b0e14);
+
+    // Subtle procedural studio IBL for realistic PBR reflections (zero external HDR assets)
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environmentIntensity = 0.75;
+
+    const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.05, 80);
+    camera.position.set(0, 1.45, 2.25);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, 1.15, 0);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.update();
+
+    // Lighting
+    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.7);
+    scene.add(hemiLight);
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 2.1);
+    dirLight.position.set(2.5, 4.2, 2.8);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(1024, 1024);
+    dirLight.shadow.camera.near = 0.5;
+    dirLight.shadow.camera.far = 12;
+    const d = 2.5;
+    dirLight.shadow.camera.left = -d;
+    dirLight.shadow.camera.right = d;
+    dirLight.shadow.camera.top = d;
+    dirLight.shadow.camera.bottom = -d;
+    scene.add(dirLight);
+
+    const rimLight = new THREE.DirectionalLight(0x7dd3fc, 0.85);
+    rimLight.position.set(-2.5, 2.0, -2.5);
+    scene.add(rimLight);
+
+    // Studio floor + subtle grid
+    const floorGeo = new THREE.CircleGeometry(6, 64);
+    floorGeo.rotateX(-Math.PI / 2);
+    const floorMat = new THREE.MeshStandardMaterial({
+      color: 0x111827,
+      roughness: 0.82,
+      metalness: 0.08
+    });
+    const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+    floorMesh.receiveShadow = true;
+    scene.add(floorMesh);
+
+    const gridHelper = new THREE.GridHelper(6, 24, 0x334155, 0x1e293b);
+    gridHelper.position.y = 0.002;
+    scene.add(gridHelper);
+
+    // Drawing & Output Groups
+    const strokeGroup = new THREE.Group();
+    strokeGroup.name = 'AirDrawingStrokes';
+    scene.add(strokeGroup);
+
+    const generatedGroup = new THREE.Group();
+    generatedGroup.name = 'GeneratedObjectRoot';
+    scene.add(generatedGroup);
+
+    // -------------------------------------------------------------------------
+    // State Variables
+    // -------------------------------------------------------------------------
+    const state = {
+      selectedColor: PALETTE[5],
+      brushSize: 0.018,
+      strokes: [],           // Completed Stroke3D objects
+      activeStroke: null,    // Currently drawn stroke
+      isDesktopDrawing: false,
+      drawPlane: new THREE.Plane(new THREE.Vector3(0, 0, 1), 0),
+      isTransforming: false,
+      hasTransformed: false,
+      activePhysics: null,
+      activeRig: null,
+      finalExportRoot: null,
+      lastTime: performance.now(),
+      vrDrawingControllerIndex: null,
+      vrSideTriggerLatch: [false, false],
+      vrIndexTriggerLatch: [false, false]
+    };
+
+    // Instantiate Modules
+    const vfx = new TransformationVFX(scene);
+    const recognitionEngine = new RecognitionEngine();
+    const reconstructionEngine = new ReconstructionEngine();
+    const refiningEngine = new RefiningEngine();
+    const physicsEngine = new PhysicsEngine({ floorY: 0 });
+    const rigEngine = new RiggingEngine();
+
+    // -------------------------------------------------------------------------
+    // UI Wiring
+    // -------------------------------------------------------------------------
+    const paletteEl = document.getElementById('palette');
+    const brushSlider = document.getElementById('brush-size');
+    const brushValEl = document.getElementById('brush-val');
+    const statusMsgEl = document.getElementById('status-msg');
+    const statusPctEl = document.getElementById('status-pct');
+    const progressFillEl = document.getElementById('progress-fill');
+    const telemetryEl = document.getElementById('telemetry-log');
+    const btnUndo = document.getElementById('btn-undo');
+    const btnClear = document.getElementById('btn-clear');
+    const btnTransform = document.getElementById('btn-transform');
+    const btnExport = document.getElementById('btn-export');
+    const btnVr = document.getElementById('btn-vr');
+    const btnSettings = document.getElementById('btn-settings');
+    const modal = document.getElementById('settings-modal');
+    const authTypeInput = document.getElementById('auth-type');
+    const secretInput = document.getElementById('api-secret');
+    const modeInput = document.getElementById('recon-mode');
+
+    function logTelemetry(msg, level = 'info') {
+      const line = document.createElement('div');
+      if (level === 'error') line.className = 'log-err';
+      else if (level === 'ok') line.className = 'log-ok';
+      else if (level === 'warn') line.className = 'log-warn';
+      const ts = new Date().toLocaleTimeString([], { hour12: false, minute: '2-digit', second: '2-digit' });
+      line.textContent = `[${ts}] ${msg}`;
+      telemetryEl.appendChild(line);
+      telemetryEl.scrollTop = telemetryEl.scrollHeight;
+      updateVRHud();
+    }
+
+    function setProgress(pct, text) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      progressFillEl.style.width = `${clamped}%`;
+      statusPctEl.textContent = `${clamped}%`;
+      if (text) statusMsgEl.textContent = text;
+      updateVRHud();
+    }
+
+    function setStagePill(stageNum, status) {
+      const pill = document.querySelector(`.stage-pill[data-stage="${stageNum}"]`);
+      if (!pill) return;
+      pill.classList.remove('active', 'done', 'error');
+      if (status) pill.classList.add(status);
+    }
+
+    function resetStagePills() {
+      for (let i = 1; i <= 5; i++) setStagePill(i, null);
+    }
+
+    // Populate palette swatches
+    PALETTE.forEach((hex) => {
+      const btn = document.createElement('button');
+      btn.className = 'swatch' + (hex === state.selectedColor ? ' active' : '');
+      btn.style.background = hex;
+      btn.title = hex;
+      btn.addEventListener('click', () => {
+        state.selectedColor = hex;
+        document.querySelectorAll('.swatch').forEach(s => s.classList.remove('active'));
+        btn.classList.add('active');
+        updateBrushTipVisual();
+        updateVRHud();
+      });
+      paletteEl.appendChild(btn);
+    });
+
+    brushSlider.addEventListener('input', () => {
+      state.brushSize = parseFloat(brushSlider.value);
+      brushValEl.textContent = `${(state.brushSize * 100).toFixed(1)}cm`;
+      updateBrushTipVisual();
+      updateVRHud();
+    });
+
+    // Settings Modal Logic
+    function loadSettings() {
+      authTypeInput.value = localStorage.getItem(STORAGE_KEY_AUTH_TYPE) || 'apiKey';
+      secretInput.value = sessionStorage.getItem(STORAGE_KEY_SECRET) || localStorage.getItem(STORAGE_KEY_SECRET) || '';
+      modeInput.value = localStorage.getItem(STORAGE_KEY_MODE) || 'gemini4-live';
+    }
+    loadSettings();
+
+    btnSettings.addEventListener('click', () => {
+      loadSettings();
+      modal.classList.add('open');
+    });
+    document.getElementById('btn-close-modal').addEventListener('click', () => modal.classList.remove('open'));
+    document.getElementById('btn-clear-secret').addEventListener('click', () => {
+      localStorage.removeItem(STORAGE_KEY_SECRET);
+      sessionStorage.removeItem(STORAGE_KEY_SECRET);
+      secretInput.value = '';
+      logTelemetry('Stored Gemini credential cleared.', 'warn');
+    });
+    document.getElementById('btn-save-modal').addEventListener('click', () => {
+      localStorage.setItem(STORAGE_KEY_AUTH_TYPE, authTypeInput.value);
+      localStorage.setItem(STORAGE_KEY_MODE, modeInput.value);
+      const val = secretInput.value.trim();
+      if (val) {
+        sessionStorage.setItem(STORAGE_KEY_SECRET, val);
+        localStorage.setItem(STORAGE_KEY_SECRET, val);
+      }
+      modal.classList.remove('open');
+      logTelemetry(`Saved settings (${modeInput.value}).`, 'ok');
+    });
+
+    // -------------------------------------------------------------------------
+    // Freehand 3D Air-Drawing Stroke Recorder
+    // -------------------------------------------------------------------------
+    function beginStroke(worldPoint, radius = state.brushSize, color = state.selectedColor) {
+      if (state.isTransforming) return;
+      const stroke = {
+        id: `stroke_${Date.now()}_${state.strokes.length}`,
+        color,
+        radius,
+        points: [{ x: worldPoint.x, y: worldPoint.y, z: worldPoint.z, t: performance.now() }],
+        mesh: null
+      };
+      state.activeStroke = stroke;
+    }
+
+    function appendStrokePoint(worldPoint) {
+      const stroke = state.activeStroke;
+      if (!stroke) return;
+      const prev = stroke.points[stroke.points.length - 1];
+      const dx = worldPoint.x - prev.x;
+      const dy = worldPoint.y - prev.y;
+      const dz = worldPoint.z - prev.z;
+      const dist = Math.hypot(dx, dy, dz);
+      const minStep = Math.max(0.004, stroke.radius * 0.35);
+      if (dist < minStep) return;
+
+      stroke.points.push({ x: worldPoint.x, y: worldPoint.y, z: worldPoint.z, t: performance.now() });
+      rebuildStrokeMesh(stroke);
+    }
+
+    function endStroke() {
+      const stroke = state.activeStroke;
+      state.activeStroke = null;
+      if (!stroke) return;
+      if (stroke.points.length < 2) {
+        if (stroke.mesh) strokeGroup.remove(stroke.mesh);
+        return;
+      }
+      rebuildStrokeMesh(stroke);
+      state.strokes.push(stroke);
+      // STRICT RULE: Nothing transforms until side trigger is pressed.
+      setProgress(0, `${state.strokes.length} stroke(s) ready — press Side Trigger (Grip) to transform.`);
+    }
+
+    function rebuildStrokeMesh(stroke) {
+      if (stroke.mesh) {
+        stroke.mesh.geometry.dispose();
+        stroke.mesh.material.dispose();
+        strokeGroup.remove(stroke.mesh);
+      }
+      if (stroke.points.length < 2) return;
+
+      const vecs = stroke.points.map(p => new THREE.Vector3(p.x, p.y, p.z));
+      const curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal', 0.5);
+      const tubularSegments = Math.min(240, Math.max(8, stroke.points.length * 3));
+      const geo = new THREE.TubeGeometry(curve, tubularSegments, stroke.radius, 8, false);
+      const mat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(stroke.color),
+        roughness: 0.45,
+        metalness: 0.05,
+        emissive: new THREE.Color(stroke.color),
+        emissiveIntensity: 0.14
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = true;
+      stroke.mesh = mesh;
+      strokeGroup.add(mesh);
+    }
+
+    function undoLastStroke() {
+      if (state.isTransforming) return;
+      const last = state.strokes.pop();
+      if (last?.mesh) {
+        last.mesh.geometry.dispose();
+        last.mesh.material.dispose();
+        strokeGroup.remove(last.mesh);
+      }
+      setProgress(0, `${state.strokes.length} stroke(s) in workspace.`);
+    }
+
+    function clearWorkspace() {
+      if (state.isTransforming) return;
+      state.strokes.forEach(s => {
+        if (s.mesh) {
+          s.mesh.geometry.dispose();
+          s.mesh.material.dispose();
+          strokeGroup.remove(s.mesh);
+        }
+      });
+      state.strokes = [];
+      strokeGroup.visible = true;
+
+      clearGeneratedScene();
+      vfx.reset();
+      resetStagePills();
+      btnExport.disabled = true;
+      state.hasTransformed = false;
+      setProgress(0, 'Workspace cleared. Ready to draw.');
+      logTelemetry('Workspace reset.');
+    }
+
+    function clearGeneratedScene() {
+      if (state.activePhysics) {
+        state.activePhysics.dispose?.();
+        state.activePhysics = null;
+      }
+      if (state.activeRig) {
+        state.activeRig.dispose?.();
+        state.activeRig = null;
+      }
+      state.finalExportRoot = null;
+      while (generatedGroup.children.length > 0) {
+        const obj = generatedGroup.children[0];
+        generatedGroup.remove(obj);
+        obj.traverse((child) => {
+          if (child.geometry) child.geometry.dispose();
+          if (child.material) {
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            mats.forEach(m => {
+              ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap'].forEach(k => m[k]?.dispose?.());
+              m.dispose();
+            });
+          }
+        });
+      }
+    }
+
+    btnUndo.addEventListener('click', undoLastStroke);
+    btnClear.addEventListener('click', clearWorkspace);
+
+    // -------------------------------------------------------------------------
+    // Desktop 3D Freehand Drawing (Shift+Drag or Direct Draw when holding Alt/Right-free)
+    // Using Left-Drag while Orbit is disabled via toggle or Shift+Left-Drag,
+    // plus simple rule: Left-click on empty space draws on camera-facing depth plane
+    // when Shift is held OR using Middle/Right mouse to orbit!
+    // Actually: Left-Drag = Draw directly in 3D, Right-Drag / Two-finger = Orbit!
+    // -------------------------------------------------------------------------
+    controls.mouseButtons = {
+      LEFT: null,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: THREE.MOUSE.ROTATE
+    };
+
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+
+    function getDesktopDrawPoint(clientX, clientY) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+      const hit = new THREE.Vector3();
+      raycaster.ray.intersectPlane(state.drawPlane, hit);
+      return hit;
+    }
+
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      if (renderer.xr.isPresenting || e.button !== 0 || state.isTransforming) return;
+      // Set drawing plane facing camera through orbit target
+      const camDir = new THREE.Vector3();
+      camera.getWorldDirection(camDir);
+      state.drawPlane.setFromNormalAndCoplanarPoint(camDir.negate(), controls.target);
+      const pt = getDesktopDrawPoint(e.clientX, e.clientY);
+      if (pt) {
+        state.isDesktopDrawing = true;
+        beginStroke(pt);
+      }
+    });
+
+    renderer.domElement.addEventListener('pointermove', (e) => {
+      if (!state.isDesktopDrawing || renderer.xr.isPresenting) return;
+      const pt = getDesktopDrawPoint(e.clientX, e.clientY);
+      if (pt) appendStrokePoint(pt);
+    });
+
+    window.addEventListener('pointerup', () => {
+      if (state.isDesktopDrawing) {
+        state.isDesktopDrawing = false;
+        endStroke();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // WebXR Setup (Meta Quest Touch Controllers + Spatial VR HUD)
+    // -------------------------------------------------------------------------
+    const controllerModelFactory = new XRControllerModelFactory();
+    const controllers = [];
+    const controllerTips = [];
+
+    // Spatial VR HUD attached to left controller (wrist panel) so Quest users can
+    // pick colors, adjust brush size, see stage progress & export without leaving VR
+    const vrHudCanvas = document.createElement('canvas');
+    vrHudCanvas.width = 512;
+    vrHudCanvas.height = 384;
+    const vrHudCtx = vrHudCanvas.getContext('2d');
+    const vrHudTex = new THREE.CanvasTexture(vrHudCanvas);
+    vrHudTex.colorSpace = THREE.SRGBColorSpace;
+
+    const vrHudMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.28, 0.21),
+      new THREE.MeshBasicMaterial({ map: vrHudTex, transparent: true, side: THREE.DoubleSide })
+    );
+    vrHudMesh.position.set(0, 0.08, -0.05);
+    vrHudMesh.rotation.x = -0.65;
+    vrHudMesh.visible = false;
+
+    const vrHotspots = [];
+    function updateVRHud() {
+      const ctx = vrHudCtx;
+      ctx.clearRect(0, 0, 512, 384);
+      ctx.fillStyle = 'rgba(13, 18, 28, 0.92)';
+      ctx.strokeStyle = 'rgba(76, 201, 240, 0.65)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(6, 6, 500, 372, 20);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#eef2f7';
+      ctx.font = 'bold 20px sans-serif';
+      ctx.fillText('VR Air Drawing Studio', 24, 40);
+
+      ctx.fillStyle = '#93a1b5';
+      ctx.font = '14px sans-serif';
+      ctx.fillText('Index Trigger: Draw   |   Side Trigger (Grip): Transform 3D', 24, 65);
+
+      vrHotspots.length = 0;
+      // Color palette row
+      PALETTE.forEach((hex, idx) => {
+        const x = 26 + idx * 46;
+        const y = 92;
+        ctx.fillStyle = hex;
+        ctx.beginPath();
+        ctx.arc(x + 16, y + 16, 15, 0, Math.PI * 2);
+        ctx.fill();
+        if (hex === state.selectedColor) {
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 3;
+          ctx.stroke();
+        }
+        vrHotspots.push({
+          uMin: (x) / 512, uMax: (x + 34) / 512,
+          vMin: 1 - (y + 34) / 384, vMax: 1 - y / 384,
+          action: () => {
+            state.selectedColor = hex;
+            updateBrushTipVisual();
+            updateVRHud();
+          }
+        });
+      });
+
+      // Brush slider bar
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '15px sans-serif';
+      ctx.fillText(`Brush Size: ${(state.brushSize * 100).toFixed(1)} cm`, 26, 162);
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(26, 174, 456, 16);
+      const tBrush = (state.brushSize - 0.006) / (0.06 - 0.006);
+      ctx.fillStyle = '#4cc9f0';
+      ctx.fillRect(26, 174, Math.max(8, 456 * tBrush), 16);
+      vrHotspots.push({
+        uMin: 26 / 512, uMax: 482 / 512,
+        vMin: 1 - 196 / 384, vMax: 1 - 168 / 384,
+        action: (u) => {
+          const norm = Math.max(0, Math.min(1, (u - 26 / 512) / (456 / 512)));
+          state.brushSize = 0.006 + norm * (0.06 - 0.006);
+          brushSlider.value = state.brushSize;
+          brushValEl.textContent = `${(state.brushSize * 100).toFixed(1)}cm`;
+          updateBrushTipVisual();
+          updateVRHud();
+        }
+      });
+
+      // Action buttons: Undo / Clear / Export GLB
+      const btns = [
+        { label: 'Undo', x: 26, w: 135, action: () => undoLastStroke() },
+        { label: 'Clear', x: 185, w: 135, action: () => clearWorkspace() },
+        { label: 'Export GLB', x: 344, w: 140, action: () => exportFinalGLB() }
+      ];
+      btns.forEach((b) => {
+        ctx.fillStyle = 'rgba(76, 201, 240, 0.2)';
+        ctx.strokeStyle = 'rgba(76, 201, 240, 0.55)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(b.x, 212, b.w, 42, 10);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 15px sans-serif';
+        ctx.fillText(b.label, b.x + 22, 238);
+        vrHotspots.push({
+          uMin: b.x / 512, uMax: (b.x + b.w) / 512,
+          vMin: 1 - 254 / 384, vMax: 1 - 212 / 384,
+          action: b.action
+        });
+      });
+
+      // Status & Progress
+      ctx.fillStyle = '#93a1b5';
+      ctx.font = '14px sans-serif';
+      const statusText = statusMsgEl.textContent.slice(0, 56);
+      ctx.fillText(statusText, 26, 292);
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(26, 310, 456, 14);
+      ctx.fillStyle = '#34d399';
+      ctx.fillRect(26, 310, 456 * (parseInt(statusPctEl.textContent, 10) || 0) / 100, 14);
+      ctx.fillStyle = '#eef2f7';
+      ctx.font = '13px sans-serif';
+      ctx.fillText(`Strokes: ${state.strokes.length}  |  Progress: ${statusPctEl.textContent}`, 26, 348);
+
+      vrHudTex.needsUpdate = true;
+    }
+
+    function updateBrushTipVisual() {
+      controllerTips.forEach((tip) => {
+        tip.scale.setScalar(Math.max(0.4, state.brushSize / 0.018));
+        tip.material.color.set(state.selectedColor);
+        tip.material.emissive.set(state.selectedColor);
+      });
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const ctrl = renderer.xr.getController(i);
+      const grip = renderer.xr.getControllerGrip(i);
+      grip.add(controllerModelFactory.createControllerModel(grip));
+      scene.add(grip);
+
+      // Pen nib placed slightly ahead of controller grip
+      const tip = new THREE.Mesh(
+        new THREE.SphereGeometry(0.014, 16, 16),
+        new THREE.MeshStandardMaterial({
+          color: new THREE.Color(state.selectedColor),
+          emissive: new THREE.Color(state.selectedColor),
+          emissiveIntensity: 0.7,
+          roughness: 0.2
+        })
+      );
+      tip.position.set(0, -0.015, -0.075);
+      ctrl.add(tip);
+      controllerTips.push(tip);
+
+      // Subtle pointer ray for interacting with the wrist VR HUD
+      const rayGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 0, -0.5)
+      ]);
+      const rayLine = new THREE.Line(
+        rayGeo,
+        new THREE.LineBasicMaterial({ color: 0x4cc9f0, transparent: true, opacity: 0.45 })
+      );
+      ctrl.add(rayLine);
+
+      if (i === 0) {
+        ctrl.add(vrHudMesh);
+      }
+
+      // WebXR squeeze event is the hardware side/grip trigger
+      ctrl.addEventListener('squeezestart', () => {
+        handleSideTriggerPressed(`XR Controller ${i} squeeze`);
+      });
+
+      scene.add(ctrl);
+      controllers.push(ctrl);
+    }
+
+    updateVRHud();
+
+    // Custom WebXR Enter/Exit Button
+    let currentXRSession = null;
+    async function toggleVR() {
+      if (!navigator.xr) {
+        logTelemetry('WebXR not available in this browser. Use Desktop 3D mode or Meta Quest Browser.', 'warn');
+        return;
+      }
+      if (currentXRSession) {
+        await currentXRSession.end();
+        return;
+      }
+      const supported = await navigator.xr.isSessionSupported('immersive-vr');
+      if (!supported) {
+        logTelemetry('immersive-vr is not supported on this device.', 'warn');
+        return;
+      }
+      const session = await navigator.xr.requestSession('immersive-vr', {
+        optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+      });
+      currentXRSession = session;
+      vrHudMesh.visible = true;
+      btnVr.textContent = 'Exit VR';
+      session.addEventListener('end', () => {
+        currentXRSession = null;
+        vrHudMesh.visible = false;
+        btnVr.textContent = 'Enter VR';
+      });
+      await renderer.xr.setSession(session);
+      logTelemetry('Entered Meta Quest WebXR session.', 'ok');
+    }
+    btnVr.addEventListener('click', toggleVR);
+
+    function pollXRControllers() {
+      const session = renderer.xr.getSession();
+      if (!session) return;
+      const tipWorld = new THREE.Vector3();
+      const ctrlRayOrigin = new THREE.Vector3();
+      const ctrlRayDir = new THREE.Vector3();
+
+      session.inputSources.forEach((source, idx) => {
+        if (idx > 1 || !source.gamepad) return;
+        const buttons = source.gamepad.buttons;
+        const ctrl = controllers[idx];
+        const tip = controllerTips[idx];
+        if (!ctrl || !tip) return;
+
+        // Index Trigger: buttons[0]
+        const indexPressed = !!buttons[0]?.pressed || (buttons[0]?.value > 0.55);
+        // Side / Grip Trigger: buttons[1]
+        const sidePressed = !!buttons[1]?.pressed || (buttons[1]?.value > 0.65);
+
+        // Edge-triggered side trigger backup (in addition to squeezestart)
+        if (sidePressed && !state.vrSideTriggerLatch[idx]) {
+          state.vrSideTriggerLatch[idx] = true;
+          handleSideTriggerPressed(`Gamepad[${idx}] side-trigger`);
+        } else if (!sidePressed) {
+          state.vrSideTriggerLatch[idx] = false;
+        }
+
+        // Check if pointing at VR HUD panel before drawing
+        let hitHud = false;
+        if (vrHudMesh.visible && idx === 1) {
+          ctrl.getWorldPosition(ctrlRayOrigin);
+          ctrl.getWorldDirection(ctrlRayDir).negate();
+          raycaster.set(ctrlRayOrigin, ctrlRayDir);
+          const hits = raycaster.intersectObject(vrHudMesh, false);
+          if (hits.length > 0 && hits[0].distance < 0.65) {
+            hitHud = true;
+            if (indexPressed && !state.vrIndexTriggerLatch[idx]) {
+              const uv = hits[0].uv;
+              for (const hs of vrHotspots) {
+                if (uv.x >= hs.uMin && uv.x <= hs.uMax && uv.y >= hs.vMin && uv.y <= hs.vMax) {
+                  hs.action(uv.x, uv.y);
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if (!hitHud) {
+          tip.getWorldPosition(tipWorld);
+          if (indexPressed && !state.vrIndexTriggerLatch[idx]) {
+            state.vrDrawingControllerIndex = idx;
+            beginStroke(tipWorld);
+          } else if (indexPressed && state.vrDrawingControllerIndex === idx) {
+            appendStrokePoint(tipWorld);
+          } else if (!indexPressed && state.vrIndexTriggerLatch[idx] && state.vrDrawingControllerIndex === idx) {
+            state.vrDrawingControllerIndex = null;
+            endStroke();
+          }
+        }
+
+        state.vrIndexTriggerLatch[idx] = indexPressed;
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Angle Offscreen Stroke Capture for Gemini 4 Live Vision
+    // -------------------------------------------------------------------------
+    function captureStrokeViews(strokes) {
+      const box = new THREE.Box3();
+      strokes.forEach(s => s.points.forEach(p => box.expandByPoint(new THREE.Vector3(p.x, p.y, p.z))));
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(0.25, size.x, size.y, size.z);
+      const dist = maxDim * 1.95;
+
+      const offCanvas = document.createElement('canvas');
+      offCanvas.width = 512;
+      offCanvas.height = 512;
+      const offRenderer = new THREE.WebGLRenderer({ canvas: offCanvas, antialias: true, preserveDrawingBuffer: true });
+      offRenderer.setSize(512, 512, false);
+
+      const offScene = new THREE.Scene();
+      offScene.background = new THREE.Color(0x0f172a);
+      offScene.add(new THREE.AmbientLight(0xffffff, 1.3));
+      const dl = new THREE.DirectionalLight(0xffffff, 1.2);
+      dl.position.set(2, 3, 2);
+      offScene.add(dl);
+
+      // Clone strokes cleanly into offscreen scene
+      strokeGroup.children.forEach(m => offScene.add(m.clone()));
+
+      const offCam = new THREE.PerspectiveCamera(42, 1, 0.02, 50);
+      const viewSpecs = [
+        { name: 'front', offset: new THREE.Vector3(0, 0, dist) },
+        { name: 'right_side', offset: new THREE.Vector3(dist, 0, 0) },
+        { name: 'top', offset: new THREE.Vector3(0, dist, 0.001) },
+        { name: 'iso_three_quarter', offset: new THREE.Vector3(dist * 0.72, dist * 0.52, dist * 0.72) }
+      ];
+
+      const views = viewSpecs.map(v => {
+        offCam.position.copy(center).add(v.offset);
+        offCam.lookAt(center);
+        offCam.updateMatrixWorld();
+        offRenderer.render(offScene, offCam);
+        const dataUrl = offCanvas.toDataURL('image/png');
+        return {
+          name: v.name,
+          mimeType: 'image/png',
+          base64: dataUrl.split(',')[1]
+        };
+      });
+
+      offRenderer.dispose();
+      return views;
+    }
+
+    // -------------------------------------------------------------------------
+    // Side-Trigger Activation & Five-Stage Pipeline Orchestrator
+    // -------------------------------------------------------------------------
+    let lastTriggerTs = 0;
+    function handleSideTriggerPressed(sourceLabel) {
+      const now = performance.now();
+      if (now - lastTriggerTs < 500) return;
+      lastTriggerTs = now;
+
+      if (state.isTransforming) {
+        logTelemetry('Transformation already running.', 'warn');
+        return;
+      }
+      if (state.strokes.length === 0) {
+        logTelemetry(`Side trigger (${sourceLabel}) pressed, but no drawing strokes exist.`, 'warn');
+        setProgress(0, 'Draw at least one 3D stroke before pressing the Side Trigger.');
+        return;
+      }
+
+      logTelemetry(`Side trigger activated (${sourceLabel}). Starting 5-stage creation...`, 'ok');
+      runFiveStagePipeline();
+    }
+
+    btnTransform.addEventListener('click', () => handleSideTriggerPressed('Desktop Button'));
+
+    async function runFiveStagePipeline() {
+      state.isTransforming = true;
+      btnTransform.disabled = true;
+      btnUndo.disabled = true;
+      btnClear.disabled = true;
+      btnExport.disabled = true;
+      resetStagePills();
+      clearGeneratedScene();
+
+      const mode = localStorage.getItem(STORAGE_KEY_MODE) || 'gemini4-live';
+      const secret = sessionStorage.getItem(STORAGE_KEY_SECRET) || localStorage.getItem(STORAGE_KEY_SECRET) || '';
+      const authType = localStorage.getItem(STORAGE_KEY_AUTH_TYPE) || 'apiKey';
+
+      let aiClient = null;
+      const serializedStrokes = state.strokes.map(s => ({
+        id: s.id,
+        color: s.color,
+        radius: s.radius,
+        points: s.points.map(p => ({ x: p.x, y: p.y, z: p.z }))
+      }));
+
+      try {
+        // Initialize VFX from actual stroke geometry
+        vfx.beginFromStrokes(serializedStrokes);
+        strokeGroup.visible = false;
+
+        // Connect to Gemini 4 Live if in AI mode
+        if (mode === 'gemini4-live') {
+          if (!secret) {
+            throw new Error('Gemini 4 Live API key/token not configured. Click "Gemini 4 Live Key" or switch to Local Geometric Mode.');
+          }
+          setProgress(4, 'Connecting to Gemini 4 Live WebSocket...');
+          aiClient = new Gemini4LiveClient({ secret, authType });
+
+          const allToolDeclarations = [
+            recognitionEngine.getToolDeclaration(),
+            reconstructionEngine.getToolDeclaration(),
+            refiningEngine.getToolDeclaration(),
+            physicsEngine.getToolDeclaration(),
+            rigEngine.getToolDeclaration()
+          ];
+
+          await aiClient.connect(
+            allToolDeclarations,
+            [
+              'You are an expert 3D computational geometry, anatomy, industrial design, physics, and rigging director.',
+              'The user drew a 3D object in VR air space. Across 5 sequential stages, you will receive multi-angle renders and 3D stroke telemetry.',
+              'In each stage, you MUST invoke the exact requested function declaration with complete, valid structured geometry instructions.',
+              'Never invent nonexistent components or skip required fields. Maintain full structural context across Stages 1 to 5.'
+            ].join(' '),
+            (chunk) => {
+              // Live voice transcript log
+              if (chunk.trim()) logTelemetry(`Gemini 4 Live: ${chunk.trim()}`);
+            }
+          );
+          logTelemetry('Gemini 4 Live session established (models/gemini-4-live).', 'ok');
+        } else {
+          logTelemetry('Running in Local Geometric Reconstruction Mode (AI disabled).', 'warn');
+        }
+
+        // Capture multi-angle renders of the 3D strokes
+        const views = captureStrokeViews(serializedStrokes);
+
+        // =====================================================================
+        // STAGE 1: Recognition & Shaping
+        // =====================================================================
+        setStagePill(1, 'active');
+        setProgress(12, 'Stage 1/5 — Recognition & 3D Volumetric Shaping...');
+        vfx.setStage(1, 0.2);
+
+        const stage1Result = await recognitionEngine.process({
+          strokes: serializedStrokes,
+          views,
+          aiClient,
+          mode
+        }, {
+          onProgress: (p, msg) => {
+            setProgress(12 + p * 10, msg);
+            vfx.setStage(1, p);
+          }
+        });
+
+        if (!stage1Result.ok) {
+          throw new Error(`Stage 1 failed: ${stage1Result.errors.join('; ')}`);
+        }
+        stage1Result.warnings.forEach(w => logTelemetry(`Stage 1 Warning: ${w}`, 'warn'));
+        logTelemetry(`Stage 1 OK: "${stage1Result.data.label}" [${stage1Result.data.category}], ${stage1Result.data.components.length} component(s).`, 'ok');
+        setStagePill(1, 'done');
+
+        // Feed recognized target volume anchors to VFX particles
+        vfx.morphParticlesToBlueprint(stage1Result.data);
+
+        // =====================================================================
+        // STAGE 2: Reconstruction
+        // =====================================================================
+        setStagePill(2, 'active');
+        setProgress(28, 'Stage 2/5 — Generating 3D Manifold Geometry...');
+        vfx.setStage(2, 0.15);
+
+        const stage2Result = await reconstructionEngine.process({
+          blueprint: stage1Result.data,
+          strokes: serializedStrokes,
+          aiClient,
+          mode
+        }, {
+          onProgress: (p, msg) => {
+            setProgress(28 + p * 18, msg);
+            vfx.setStage(2, p);
+          }
+        });
+
+        if (!stage2Result.ok) {
+          throw new Error(`Stage 2 failed: ${stage2Result.errors.join('; ')}`);
+        }
+        stage2Result.warnings.forEach(w => logTelemetry(`Stage 2 Warning: ${w}`, 'warn'));
+        logTelemetry(`Stage 2 OK: ${stage2Result.data.totalVertices} verts, ${stage2Result.data.totalTriangles} tris reconstructed.`, 'ok');
+
+        // Add real reconstructed mesh to scene with progressive reveal shader hooked in vfx.js
+        generatedGroup.add(stage2Result.data.rootGroup);
+        vfx.attachRevealToObject(stage2Result.data.rootGroup);
+        setStagePill(2, 'done');
+
+        // =====================================================================
+        // STAGE 3: Refinement & PBR Materials
+        // =====================================================================
+        setStagePill(3, 'active');
+        setProgress(50, 'Stage 3/5 — Refining Topology, UVs & PBR Textures...');
+        vfx.setStage(3, 0.15);
+
+        const stage3Result = await refiningEngine.process({
+          asset: stage2Result.data,
+          blueprint: stage1Result.data,
+          strokes: serializedStrokes,
+          aiClient,
+          mode
+        }, {
+          onProgress: (p, msg) => {
+            setProgress(50 + p * 18, msg);
+            vfx.setStage(3, p);
+          }
+        });
+
+        if (!stage3Result.ok) {
+          throw new Error(`Stage 3 failed: ${stage3Result.errors.join('; ')}`);
+        }
+        stage3Result.warnings.forEach(w => logTelemetry(`Stage 3 Warning: ${w}`, 'warn'));
+        logTelemetry(`Stage 3 OK: Refined to ${stage3Result.data.totalVertices} verts, ${stage3Result.metrics.materialsBuilt} PBR material(s).`, 'ok');
+        vfx.transitionToRefinedMaterials(stage3Result.data.rootGroup);
+        setStagePill(3, 'done');
+
+        // =====================================================================
+        // STAGE 4: Physics & Dynamics
+        // =====================================================================
+        setStagePill(4, 'active');
+        setProgress(72, 'Stage 4/5 — Computing Inertia, Colliders & Dynamics...');
+        vfx.setStage(4, 0.2);
+
+        const stage4Result = await physicsEngine.process({
+          asset: stage3Result.data,
+          blueprint: stage1Result.data,
+          aiClient,
+          mode
+        }, {
+          onProgress: (p, msg) => {
+            setProgress(72 + p * 12, msg);
+            vfx.setStage(4, p);
+          }
+        });
+
+        if (!stage4Result.ok) {
+          throw new Error(`Stage 4 failed: ${stage4Result.errors.join('; ')}`);
+        }
+        stage4Result.warnings.forEach(w => logTelemetry(`Stage 4 Warning: ${w}`, 'warn'));
+        state.activePhysics = stage4Result.data.world;
+        logTelemetry(`Stage 4 OK: Mass ${stage4Result.data.totalMass.toFixed(2)}kg, ${stage4Result.data.colliders.length} hull collider(s).`, 'ok');
+        vfx.pulsePhysicsField(stage4Result.data);
+        setStagePill(4, 'done');
+
+        // =====================================================================
+        // STAGE 5: Rigging & Animation
+        // =====================================================================
+        setStagePill(5, 'active');
+        setProgress(86, 'Stage 5/5 — Evaluating Rigging, IK & Procedural Motion...');
+        vfx.setStage(5, 0.2);
+
+        const stage5Result = await rigEngine.process({
+          asset: stage3Result.data,
+          physics: stage4Result.data,
+          blueprint: stage1Result.data,
+          aiClient,
+          mode
+        }, {
+          onProgress: (p, msg) => {
+            setProgress(86 + p * 12, msg);
+            vfx.setStage(5, p);
+          }
+        });
+
+        if (!stage5Result.ok) {
+          throw new Error(`Stage 5 failed: ${stage5Result.errors.join('; ')}`);
+        }
+        stage5Result.warnings.forEach(w => logTelemetry(`Stage 5 Warning: ${w}`, 'warn'));
+        state.activeRig = stage5Result.data;
+        state.finalExportRoot = stage3Result.data.rootGroup;
+
+        if (stage5Result.data.rigged) {
+          vfx.highlightRigBones(stage5Result.data.skeleton);
+          logTelemetry(`Stage 5 OK: Rigged (${stage5Result.data.category}), ${stage5Result.data.skeleton.bones.length} bones, ${stage5Result.data.clips.length} clip(s).`, 'ok');
+        } else {
+          logTelemetry(`Stage 5 OK: ${stage5Result.data.reason}`, 'ok');
+        }
+        setStagePill(5, 'done');
+
+        vfx.complete();
+        state.hasTransformed = true;
+        btnExport.disabled = false;
+        setProgress(100, `Complete — "${stage1Result.data.label}" ready (GLB export enabled).`);
+
+      } catch (err) {
+        console.error(err);
+        // Mark active pill as error and restore strokes so user never loses drawing!
+        const activePill = document.querySelector('.stage-pill.active');
+        if (activePill) {
+          activePill.classList.remove('active');
+          activePill.classList.add('error');
+        }
+        strokeGroup.visible = true;
+        vfx.abort();
+        logTelemetry(err.message || 'Unknown reconstruction error.', 'error');
+        setProgress(0, `Error: ${err.message}`);
+      } finally {
+        if (aiClient) aiClient.close();
+        state.isTransforming = false;
+        btnTransform.disabled = false;
+        btnUndo.disabled = false;
+        btnClear.disabled = false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // GLB Binary Export
+    // -------------------------------------------------------------------------
+    function exportFinalGLB() {
+      if (!state.finalExportRoot) {
+        logTelemetry('No completed 3D object to export.', 'warn');
+        return;
+      }
+      logTelemetry('Packaging binary GLB (meshes, PBR textures, skeleton & animations)...');
+      const exporter = new GLTFExporter();
+      const animations = state.activeRig?.clips || [];
+      exporter.parse(
+        state.finalExportRoot,
+        (gltfBinary) => {
+          const blob = new Blob([gltfBinary], { type: 'model/gltf-binary' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `vr-creation-${Date.now()}.glb`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          logTelemetry(`Exported GLB (${(blob.size / 1024).toFixed(1)} KB).`, 'ok');
+        },
+        (err) => {
+          logTelemetry(`GLB export failed: ${err?.message || err}`, 'error');
+        },
+        { binary: true, animations }
+      );
+    }
+    btnExport.addEventListener('click', exportFinalGLB);
+
+    // -------------------------------------------------------------------------
+    // Resize & Render Loop
+    // -------------------------------------------------------------------------
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    renderer.setAnimationLoop((now) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - state.lastTime) / 1000));
+      state.lastTime = now;
+
+      if (renderer.xr.isPresenting) {
+        pollXRControllers();
+      } else {
+        controls.update();
+      }
+
+      vfx.update(dt, now * 0.001);
+
+      if (state.activePhysics && !state.isTransforming) {
+        state.activePhysics.step(dt);
+      }
+      if (state.activeRig && !state.isTransforming) {
+        state.activeRig.update(dt, now * 0.001);
+      }
+
+      renderer.render(scene, camera);
+    });
+  </script>
 </body>
 </html>
