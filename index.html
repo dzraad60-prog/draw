@@ -1,0 +1,51 @@
+
+---
+
+## 4. Browser entry files
+
+### `public/index.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>VR Air Drawing → 3D</title>
+  <link rel="stylesheet" href="./styles.css" />
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.180.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.180.0/examples/jsm/",
+      "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <strong>VR Air Drawing → 3D</strong>
+    <span id="status">Connecting to AI director…</span>
+  </div>
+
+  <div id="desktop-toolbar">
+    <div id="colors"></div>
+    <label class="slider-label">
+      Brush
+      <input id="brush-size" type="range" min="0.003" max="0.04" step="0.001" value="0.012" />
+    </label>
+    <button id="undo-btn">Undo</button>
+    <button id="clear-btn">Clear</button>
+    <button id="transform-btn">Transform</button>
+  </div>
+
+  <div id="help">
+    Hold trigger / left mouse to draw. Press grip / squeeze, `T`, or Transform
+    to start the AI-directed reconstruction.
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
