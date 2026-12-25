@@ -3,9 +3,10 @@ import * as THREE from 'three';
 /**
  * RecognitionEngine (Stage 1 — Recognition & Shaping)
  * ----------------------------------------------------
- * Analyzes raw 3D VR air-drawing strokes geometrically and semantically
- * (via Gemini 4 Live multimodal tool calling) to produce a validated
- * volumetric RecognitionBlueprint for Stage 2 reconstruction.
+ * Pure computational geometry engine (Zero external API):
+ * Extracts 3D PCA principal drawing plane, separates outer silhouette strokes,
+ * interior detail strokes (buttons/screens/eyes/patterns), and 3D out-of-plane
+ * appendages, and produces a validated volumetric RecognitionBlueprint.
  */
 export class RecognitionEngine {
   constructor() {
@@ -13,228 +14,58 @@ export class RecognitionEngine {
     this.stageName = 'Recognition & Shaping';
   }
 
-  /**
-   * Gemini 4 Live Function Declaration for Stage 1.
-   */
-  getToolDeclaration() {
-    return {
-      name: 'submit_recognition_blueprint',
-      description:
-        'Submit a complete 3D semantic and volumetric decomposition of the user air-drawing. ' +
-        'Identify arbitrary objects (animals, characters, furniture, vehicles, machines, or unfamiliar creations), ' +
-        'estimate missing 3D depth/volume, detect overlapping or symmetric components, and assign reconstruction strategies.',
-      parameters: {
-        type: 'OBJECT',
-        properties: {
-          label: {
-            type: 'STRING',
-            description: 'Specific descriptive name of the drawn object (e.g., "Dragon", "Sports Car", "Desk Lamp", "Alien Mech").'
-          },
-          category: {
-            type: 'STRING',
-            enum: ['animal', 'character', 'machine', 'vehicle', 'static'],
-            description: 'Top-level functional category determining physics and rigging behavior.'
-          },
-          confidence: {
-            type: 'NUMBER',
-            description: 'Confidence score between 0.0 and 1.0.'
-          },
-          description: {
-            type: 'STRING',
-            description: 'Concise structural description explaining proportions, depth estimation, and overlapping components.'
-          },
-          estimatedDepthRatio: {
-            type: 'NUMBER',
-            description: 'Estimated Z-depth relative to major width/height (0.15 to 1.5) if the drawing appears flat.'
-          },
-          bilateralSymmetry: {
-            type: 'BOOLEAN',
-            description: 'True if left/right mirror symmetry applies to the object.'
-          },
-          components: {
-            type: 'ARRAY',
-            description: 'List of 3D structural components forming the complete object.',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                id: { type: 'STRING' },
-                name: { type: 'STRING', description: 'Anatomical or mechanical part name (e.g., torso, head, wing_L, wheel_FL, chassis).' },
-                role: {
-                  type: 'STRING',
-                  enum: ['core', 'head', 'limb', 'appendage', 'wheel', 'wing', 'tail', 'prop', 'shell', 'detail'],
-                  description: 'Structural role of this part.'
-                },
-                generatorHint: {
-                  type: 'STRING',
-                  enum: ['sdf_marching_cubes', 'rmf_loft', 'lathe_revolve', 'bevel_extrude'],
-                  description: 'Best 3D geometry generator for this part.'
-                },
-                blendGroup: {
-                  type: 'STRING',
-                  description: 'Components sharing the same non-empty blendGroup fuse smoothly via SDF smooth-min (e.g., "organic_body").'
-                },
-                matchedStrokeIndices: {
-                  type: 'ARRAY',
-                  items: { type: 'NUMBER' },
-                  description: 'Indices from the provided stroke/cluster summary corresponding to this component. Empty if inferred/completed.'
-                },
-                centerWorld: {
-                  type: 'ARRAY',
-                  items: { type: 'NUMBER' },
-                  description: '3D [x, y, z] center in world meters.'
-                },
-                sizeWorld: {
-                  type: 'ARRAY',
-                  items: { type: 'NUMBER' },
-                  description: '3D [width, height, depth] extents in meters.'
-                },
-                spinePoints: {
-                  type: 'ARRAY',
-                  description: 'Ordered 3D centerline points [[x,y,z], ...] along this component.',
-                  items: {
-                    type: 'ARRAY',
-                    items: { type: 'NUMBER' }
-                  }
-                },
-                profileRadii: {
-                  type: 'ARRAY',
-                  items: { type: 'NUMBER' },
-                  description: 'Cross-sectional radius in meters corresponding to spinePoints.'
-                },
-                superellipseExp: {
-                  type: 'NUMBER',
-                  description: 'Cross-section shape factor: 2.0 for circular/organic, 3.5-6.0 for rounded-box/mechanical.'
-                },
-                symmetryMirror: {
-                  type: 'BOOLEAN',
-                  description: 'If true and only one side was drawn, mirror across the symmetry plane.'
-                },
-                materialHint: {
-                  type: 'STRING',
-                  description: 'Material appearance (e.g., "scales", "fur", "skin", "painted_metal", "brushed_steel", "wood", "ceramic", "glass", "rubber").'
-                },
-                flexibility: {
-                  type: 'NUMBER',
-                  description: '0.0 (rigid) to 1.0 (soft/flexible like tail, tentacle, antenna, cloth).'
-                }
-              },
-              required: ['id', 'name', 'role', 'generatorHint', 'centerWorld', 'sizeWorld']
-            }
-          },
-          connections: {
-            type: 'ARRAY',
-            description: 'Structural joints or attachment points between components.',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                parentId: { type: 'STRING' },
-                childId: { type: 'STRING' },
-                jointType: {
-                  type: 'STRING',
-                  enum: ['fused', 'ball', 'hinge', 'wheel_axle', 'fixed']
-                },
-                anchorWorld: {
-                  type: 'ARRAY',
-                  items: { type: 'NUMBER' }
-                }
-              },
-              required: ['parentId', 'childId', 'jointType']
-            }
-          }
-        },
-        required: ['label', 'category', 'confidence', 'description', 'components']
-      }
-    };
-  }
-
-  // ---------------------------------------------------------------------------
-  // Main Entry Point
-  // ---------------------------------------------------------------------------
   async process(input, context = {}) {
     const warnings = [];
     const errors = [];
     const onProgress = context.onProgress || (() => {});
 
     try {
-      const { strokes, views = [], aiClient = null, mode = 'gemini4-live' } = input || {};
+      const { strokes, inflationStyle = 'auto' } = input || {};
       if (!Array.isArray(strokes) || strokes.length === 0) {
         errors.push('No drawing strokes supplied to RecognitionEngine.');
         return this._fail(errors, warnings);
       }
 
-      onProgress(0.15, 'Stage 1/5 — Resampling & extracting 3D stroke topology...');
-      const analyzedStrokes = this._preprocessStrokes(strokes);
-      if (analyzedStrokes.length === 0) {
+      onProgress(0.18, 'Stage 1/5 — Resampling 3D strokes & detecting loops...');
+      const analyzed = this._preprocessStrokes(strokes);
+      if (analyzed.length === 0) {
         errors.push('All strokes were degenerate (fewer than 2 distinct points).');
         return this._fail(errors, warnings);
       }
 
-      onProgress(0.32, 'Stage 1/5 — Computing 3D PCA orientation & bilateral symmetry...');
-      const allPoints = analyzedStrokes.flatMap(s => s.resampled);
-      const principalAxes = this._computePCAAndBounds(allPoints);
-      const symmetry = this._detectBilateralSymmetry(allPoints, principalAxes);
-      principalAxes.symmetryScore = symmetry.score;
-      principalAxes.symmetryPlane = symmetry.plane;
+      onProgress(0.45, 'Stage 1/5 — Computing 3D PCA drawing plane & symmetry...');
+      const allPts = analyzed.flatMap(s => s.resampled);
+      const pca = this._computePCAFrame(allPts);
+      const symmetry = this._detectBilateralSymmetry(allPts, pca);
+      pca.symmetryScore = symmetry.score;
+      pca.symmetryPlane = symmetry.plane;
 
-      onProgress(0.48, 'Stage 1/5 — Clustering overlapping parts & extracting junctions...');
-      const clusters = this._clusterStrokes(analyzedStrokes, principalAxes);
+      // Project all strokes onto (uAxis, vAxis, nAxis) around pca.origin
+      this._projectStrokesToPlane(analyzed, pca);
 
-      let blueprint;
+      onProgress(0.75, 'Stage 1/5 — Separating silhouette, interior details & 3D parts...');
+      const blueprint = this._buildBlueprintFromAnalysis(analyzed, pca, inflationStyle, warnings);
 
-      if (mode === 'gemini4-live') {
-        if (!aiClient) {
-          errors.push('Gemini 4 Live client is required in gemini4-live mode.');
-          return this._fail(errors, warnings);
-        }
-        onProgress(0.62, 'Stage 1/5 — Querying Gemini 4 Live for semantic 3D interpretation...');
-        const aiResult = await this._queryGeminiRecognition(
-          aiClient,
-          analyzedStrokes,
-          clusters,
-          principalAxes,
-          views
-        );
-        blueprint = this._reconcileAIBlueprint(
-          aiResult.args,
-          analyzedStrokes,
-          clusters,
-          principalAxes,
-          warnings
-        );
-      } else {
-        onProgress(0.65, 'Stage 1/5 — Building geometric volumetric blueprint (Local Mode)...');
-        blueprint = this._buildLocalGeometricBlueprint(
-          analyzedStrokes,
-          clusters,
-          principalAxes,
-          warnings
-        );
-      }
-
-      onProgress(0.85, 'Stage 1/5 — Completing missing depth & validating blueprint...');
-      this._completeMissingDepthAndMirrors(blueprint, principalAxes, warnings);
       const validation = this._validateBlueprint(blueprint);
       warnings.push(...validation.warnings);
-
       if (!validation.valid) {
         errors.push(...validation.errors);
         return this._fail(errors, warnings);
       }
 
-      onProgress(1.0, 'Stage 1/5 — Recognition & shaping validated.');
+      onProgress(1.0, 'Stage 1/5 — Structural analysis complete.');
       return {
         ok: true,
         stage: this.stage,
         stageName: this.stageName,
         data: blueprint,
         metrics: {
-          strokeCount: analyzedStrokes.length,
-          clusterCount: clusters.length,
+          strokeCount: analyzed.length,
           componentCount: blueprint.components.length,
-          planarity: Number(principalAxes.planarity.toFixed(3)),
-          symmetryScore: Number(principalAxes.symmetryScore.toFixed(3)),
-          category: blueprint.category,
-          confidence: blueprint.confidence
+          interiorDetailCount: blueprint.interiorStrokes.length,
+          inflationMode: blueprint.inflationMode,
+          planarity: Number(pca.planarity.toFixed(3)),
+          symmetryScore: Number(pca.symmetryScore.toFixed(3))
         },
         warnings,
         errors
@@ -258,7 +89,7 @@ export class RecognitionEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // 1. Stroke Resampling, Simplification & Topological Feature Extraction
+  // 1. Stroke Resampling, Simplification & Corner Analysis
   // ---------------------------------------------------------------------------
   _preprocessStrokes(strokes) {
     const out = [];
@@ -272,10 +103,10 @@ export class RecognitionEngine {
       if (pts.length < 2) continue;
 
       const length = this._polylineLength(pts);
-      if (length < 0.015) continue;
+      if (length < 0.012) continue;
 
-      const resampled = this._resamplePolyline(pts, Math.min(48, Math.max(10, Math.ceil(length / 0.025))));
-      const simplified = this._rdpSimplify3D(resampled, Math.max(0.004, (raw.radius || 0.018) * 0.35));
+      const resampled = this._resamplePolyline(pts, Math.min(72, Math.max(12, Math.ceil(length / 0.018))));
+      const simplified = this._rdpSimplify3D(resampled, Math.max(0.005, (raw.radius || 0.016) * 0.45));
 
       const box = new THREE.Box3().setFromPoints(resampled);
       const center = box.getCenter(new THREE.Vector3());
@@ -283,24 +114,24 @@ export class RecognitionEngine {
       const diag = size.length();
 
       const startEndDist = resampled[0].distanceTo(resampled[resampled.length - 1]);
-      const closedLoop = startEndDist < Math.max(0.04, length * 0.16, diag * 0.22);
-
-      const strokePca = this._computePCAAndBounds(resampled);
+      const closedLoop = startEndDist < Math.max(0.045, length * 0.17, diag * 0.24);
+      const cornerSharpness = this._computeCornerSharpness(simplified);
 
       out.push({
         index: idx,
         id: raw.id || `stroke_${idx}`,
-        color: raw.color || '#4cc9f0',
-        radius: Math.max(0.005, raw.radius || 0.018),
+        color: raw.color || '#38bdf8',
+        radius: Math.max(0.005, raw.radius || 0.016),
         length,
         closedLoop,
-        planarity: strokePca.planarity,
-        box,
+        cornerSharpness,
         center: { x: center.x, y: center.y, z: center.z },
         size: { x: size.x, y: size.y, z: size.z },
         resampled: resampled.map(v => ({ x: v.x, y: v.y, z: v.z })),
         simplified: simplified.map(v => ({ x: v.x, y: v.y, z: v.z })),
-        pca: strokePca
+        uvPoints: [],
+        wValues: [],
+        uvBounds: null
       });
     }
     return out;
@@ -308,17 +139,13 @@ export class RecognitionEngine {
 
   _polylineLength(pts) {
     let total = 0;
-    for (let i = 1; i < pts.length; i++) {
-      total += pts[i].distanceTo(pts[i - 1]);
-    }
+    for (let i = 1; i < pts.length; i++) total += pts[i].distanceTo(pts[i - 1]);
     return total;
   }
 
   _resamplePolyline(pts, targetCount) {
     const cum = [0];
-    for (let i = 1; i < pts.length; i++) {
-      cum.push(cum[i - 1] + pts[i].distanceTo(pts[i - 1]));
-    }
+    for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + pts[i].distanceTo(pts[i - 1]));
     const total = cum[cum.length - 1];
     if (total < 1e-6) return pts.slice(0, 2);
 
@@ -336,65 +163,62 @@ export class RecognitionEngine {
 
   _rdpSimplify3D(pts, epsilon) {
     if (pts.length <= 2) return pts.slice();
-    const first = pts[0];
-    const last = pts[pts.length - 1];
+    const first = pts[0], last = pts[pts.length - 1];
     const line = new THREE.Line3(first, last);
     const closest = new THREE.Vector3();
-
-    let maxDist = 0;
-    let index = -1;
+    let maxDist = 0, index = -1;
     for (let i = 1; i < pts.length - 1; i++) {
       line.closestPointToPoint(pts[i], true, closest);
       const d = pts[i].distanceTo(closest);
-      if (d > maxDist) {
-        maxDist = d;
-        index = i;
-      }
+      if (d > maxDist) { maxDist = d; index = i; }
     }
-
     if (maxDist > epsilon && index !== -1) {
-      const left = this._rdpSimplify3D(pts.slice(0, index + 1), epsilon);
-      const right = this._rdpSimplify3D(pts.slice(index), epsilon);
-      return left.slice(0, -1).concat(right);
+      return this._rdpSimplify3D(pts.slice(0, index + 1), epsilon)
+        .slice(0, -1)
+        .concat(this._rdpSimplify3D(pts.slice(index), epsilon));
     }
     return [first, last];
   }
 
+  _computeCornerSharpness(simplifiedPts) {
+    if (simplifiedPts.length < 3) return 0;
+    let sharpCount = 0;
+    let totalAngles = 0;
+    for (let i = 1; i < simplifiedPts.length - 1; i++) {
+      const a = new THREE.Vector3().subVectors(simplifiedPts[i], simplifiedPts[i - 1]);
+      const b = new THREE.Vector3().subVectors(simplifiedPts[i + 1], simplifiedPts[i]);
+      if (a.lengthSq() < 1e-6 || b.lengthSq() < 1e-6) continue;
+      a.normalize();
+      b.normalize();
+      const dot = THREE.MathUtils.clamp(a.dot(b), -1, 1);
+      const angleDeg = THREE.MathUtils.radToDeg(Math.acos(dot));
+      totalAngles++;
+      if (angleDeg > 52 && angleDeg < 135) sharpCount++;
+    }
+    return totalAngles > 0 ? sharpCount / totalAngles : 0;
+  }
+
   // ---------------------------------------------------------------------------
-  // 2. Exact 3x3 Symmetric Jacobi Eigenvalue PCA + Bounds
+  // 2. 3D Jacobi PCA Drawing Plane Extraction
   // ---------------------------------------------------------------------------
-  _computePCAAndBounds(points) {
+  _computePCAFrame(points) {
     const n = points.length;
     const mean = { x: 0, y: 0, z: 0 };
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
     for (const p of points) {
-      mean.x += p.x;
-      mean.y += p.y;
-      mean.z += p.z;
-      if (p.x < minX) minX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.z < minZ) minZ = p.z;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y > maxY) maxY = p.y;
-      if (p.z > maxZ) maxZ = p.z;
+      mean.x += p.x; mean.y += p.y; mean.z += p.z;
+      if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.z < minZ) minZ = p.z;
+      if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y; if (p.z > maxZ) maxZ = p.z;
     }
-    mean.x /= n;
-    mean.y /= n;
-    mean.z /= n;
+    mean.x /= n; mean.y /= n; mean.z /= n;
 
     let cxx = 0, cxy = 0, cxz = 0, cyy = 0, cyz = 0, czz = 0;
     for (const p of points) {
-      const dx = p.x - mean.x;
-      const dy = p.y - mean.y;
-      const dz = p.z - mean.z;
-      cxx += dx * dx;
-      cxy += dx * dy;
-      cxz += dx * dz;
-      cyy += dy * dy;
-      cyz += dy * dz;
-      czz += dz * dz;
+      const dx = p.x - mean.x, dy = p.y - mean.y, dz = p.z - mean.z;
+      cxx += dx * dx; cxy += dx * dy; cxz += dx * dz;
+      cyy += dy * dy; cyz += dy * dz; czz += dz * dz;
     }
     const invN = 1 / Math.max(1, n);
     const A = [
@@ -402,11 +226,7 @@ export class RecognitionEngine {
       [cxy * invN, cyy * invN, cyz * invN],
       [cxz * invN, cyz * invN, czz * invN]
     ];
-    const V = [
-      [1, 0, 0],
-      [0, 1, 0],
-      [0, 0, 1]
-    ];
+    const V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
 
     for (let iter = 0; iter < 24; iter++) {
       let p = 0, q = 1, maxOff = Math.abs(A[0][1]);
@@ -414,31 +234,20 @@ export class RecognitionEngine {
       if (Math.abs(A[1][2]) > maxOff) { p = 1; q = 2; maxOff = Math.abs(A[1][2]); }
       if (maxOff < 1e-10) break;
 
-      const app = A[p][p];
-      const aqq = A[q][q];
-      const apq = A[p][q];
+      const app = A[p][p], aqq = A[q][q], apq = A[p][q];
       const tau = (aqq - app) / (2 * apq);
-      const t = tau >= 0
-        ? 1 / (tau + Math.sqrt(1 + tau * tau))
-        : -1 / (-tau + Math.sqrt(1 + tau * tau));
-      const c = 1 / Math.sqrt(1 + t * t);
-      const s = t * c;
+      const t = tau >= 0 ? 1 / (tau + Math.sqrt(1 + tau * tau)) : -1 / (-tau + Math.sqrt(1 + tau * tau));
+      const c = 1 / Math.sqrt(1 + t * t), s = t * c;
 
-      A[p][p] = app - t * apq;
-      A[q][q] = aqq + t * apq;
-      A[p][q] = A[q][p] = 0;
-
+      A[p][p] = app - t * apq; A[q][q] = aqq + t * apq; A[p][q] = A[q][p] = 0;
       for (let r = 0; r < 3; r++) {
         if (r !== p && r !== q) {
-          const arp = A[r][p];
-          const arq = A[r][q];
+          const arp = A[r][p], arq = A[r][q];
           A[r][p] = A[p][r] = c * arp - s * arq;
           A[r][q] = A[q][r] = s * arp + c * arq;
         }
-        const vrp = V[r][p];
-        const vrq = V[r][q];
-        V[r][p] = c * vrp - s * vrq;
-        V[r][q] = s * vrp + c * vrq;
+        const vrp = V[r][p], vrq = V[r][q];
+        V[r][p] = c * vrp - s * vrq; V[r][q] = s * vrp + c * vrq;
       }
     }
 
@@ -452,18 +261,27 @@ export class RecognitionEngine {
     const lambda3 = Math.max(0, pairs[2].val);
     const planarity = THREE.MathUtils.clamp(1 - Math.sqrt(lambda3 / lambda1), 0, 1);
 
+    // Build intuitive drawing plane basis: (uAxis = right, vAxis = up, nAxis = out-of-plane)
+    const worldUp = new THREE.Vector3(0, 1, 0);
+    let nAxis = pairs[2].vec.clone().normalize();
+    // If drawing is nearly vertical plane, orient nAxis toward +Z (viewer)
+    if (Math.abs(nAxis.y) < 0.5 && nAxis.z < 0) nAxis.negate();
+    else if (Math.abs(nAxis.y) >= 0.5 && nAxis.y < 0) nAxis.negate();
+
+    // Choose vAxis aligned as closely to worldUp as possible within the plane
+    let vAxis = worldUp.clone().addScaledVector(nAxis, -worldUp.dot(nAxis));
+    if (vAxis.lengthSq() < 1e-4) vAxis = pairs[1].vec.clone();
+    else vAxis.normalize();
+
+    let uAxis = new THREE.Vector3().crossVectors(vAxis, nAxis).normalize();
+    if (uAxis.x < -0.2) {
+      uAxis.negate();
+      nAxis.negate();
+    }
+
     const extX = Math.max(0.03, maxX - minX);
     const extY = Math.max(0.03, maxY - minY);
     const extZ = Math.max(0.03, maxZ - minZ);
-
-    const up = new THREE.Vector3(0, 1, 0);
-    const right = pairs[0].vec.clone();
-    if (Math.abs(right.dot(up)) > 0.85) {
-      right.copy(pairs[1].vec);
-    }
-    if (right.x < 0) right.negate();
-    const forward = new THREE.Vector3().crossVectors(right, up).normalize();
-    const orthoUp = new THREE.Vector3().crossVectors(forward, right).normalize();
 
     return {
       origin: { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5, z: (minZ + maxZ) * 0.5 },
@@ -472,672 +290,305 @@ export class RecognitionEngine {
       min: { x: minX, y: minY, z: minZ },
       max: { x: maxX, y: maxY, z: maxZ },
       diagonal: Math.hypot(extX, extY, extZ),
-      right: { x: right.x, y: right.y, z: right.z },
-      up: { x: orthoUp.x, y: orthoUp.y, z: orthoUp.z },
-      forward: { x: forward.x, y: forward.y, z: forward.z },
-      eigenvalues: [pairs[0].val, pairs[1].val, pairs[2].val],
+      uAxis: { x: uAxis.x, y: uAxis.y, z: uAxis.z },
+      vAxis: { x: vAxis.x, y: vAxis.y, z: vAxis.z },
+      nAxis: { x: nAxis.x, y: nAxis.y, z: nAxis.z },
       planarity,
       symmetryScore: 0,
-      symmetryPlane: { point: mean, normal: { x: 1, y: 0, z: 0 } }
+      symmetryPlane: { point: mean, normal: { x: uAxis.x, y: uAxis.y, z: uAxis.z } }
     };
   }
 
-  // ---------------------------------------------------------------------------
-  // 3. Bilateral Symmetry Detection
-  // ---------------------------------------------------------------------------
   _detectBilateralSymmetry(points, pca) {
     if (points.length < 8) {
-      return { score: 0, plane: { point: pca.origin, normal: { x: 1, y: 0, z: 0 } } };
+      return { score: 0, plane: { point: pca.origin, normal: pca.uAxis } };
     }
-    const stride = Math.max(1, Math.floor(points.length / 180));
+    const stride = Math.max(1, Math.floor(points.length / 160));
     const sample = [];
     for (let i = 0; i < points.length; i += stride) {
       sample.push(new THREE.Vector3(points[i].x, points[i].y, points[i].z));
     }
 
-    const candidates = [
-      new THREE.Vector3(1, 0, 0),
-      new THREE.Vector3(pca.right.x, pca.right.y, pca.right.z).normalize(),
-      new THREE.Vector3(pca.forward.x, pca.forward.y, pca.forward.z).normalize()
-    ];
-
+    const normal = new THREE.Vector3(pca.uAxis.x, pca.uAxis.y, pca.uAxis.z).normalize();
     const origin = new THREE.Vector3(pca.origin.x, pca.origin.y, pca.origin.z);
-    let bestScore = 0;
-    let bestNormal = candidates[0];
+    let sumMinDist = 0;
+    const reflected = new THREE.Vector3();
+    const delta = new THREE.Vector3();
 
-    for (const normal of candidates) {
-      let sumMinDist = 0;
-      const reflected = new THREE.Vector3();
-      const delta = new THREE.Vector3();
-
-      for (const p of sample) {
-        delta.subVectors(p, origin);
-        const signed = delta.dot(normal);
-        reflected.copy(p).addScaledVector(normal, -2 * signed);
-
-        let minDistSq = Infinity;
-        for (const q of sample) {
-          const dSq = reflected.distanceToSquared(q);
-          if (dSq < minDistSq) minDistSq = dSq;
-        }
-        sumMinDist += Math.sqrt(minDistSq);
+    for (const p of sample) {
+      delta.subVectors(p, origin);
+      const signed = delta.dot(normal);
+      reflected.copy(p).addScaledVector(normal, -2 * signed);
+      let minD2 = Infinity;
+      for (const q of sample) {
+        const d2 = reflected.distanceToSquared(q);
+        if (d2 < minD2) minD2 = d2;
       }
-
-      const avgError = sumMinDist / sample.length;
-      const normError = avgError / Math.max(0.05, pca.diagonal);
-      const score = THREE.MathUtils.clamp(1 - normError * 4.5, 0, 1);
-      if (score > bestScore) {
-        bestScore = score;
-        bestNormal = normal.clone();
-      }
+      sumMinDist += Math.sqrt(minD2);
     }
 
+    const avgError = sumMinDist / sample.length;
+    const score = THREE.MathUtils.clamp(1 - (avgError / Math.max(0.05, pca.diagonal)) * 4.5, 0, 1);
     return {
-      score: bestScore,
-      plane: {
-        point: { ...pca.origin },
-        normal: { x: bestNormal.x, y: bestNormal.y, z: bestNormal.z }
-      }
+      score,
+      plane: { point: { ...pca.origin }, normal: { x: normal.x, y: normal.y, z: normal.z } }
     };
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Spatial Proximity Clustering & Overlap/Junction Detection
+  // 3. Project Strokes onto Drawing Plane & Separate Silhouette vs Details
   // ---------------------------------------------------------------------------
-  _clusterStrokes(strokes, pca) {
-    const n = strokes.length;
-    const parent = Array.from({ length: n }, (_, i) => i);
-    const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
-    const union = (a, b) => {
-      const ra = find(a), rb = find(b);
-      if (ra !== rb) parent[rb] = ra;
-    };
+  _projectStrokesToPlane(strokes, pca) {
+    const origin = new THREE.Vector3(pca.origin.x, pca.origin.y, pca.origin.z);
+    const uA = new THREE.Vector3(pca.uAxis.x, pca.uAxis.y, pca.uAxis.z);
+    const vA = new THREE.Vector3(pca.vAxis.x, pca.vAxis.y, pca.vAxis.z);
+    const nA = new THREE.Vector3(pca.nAxis.x, pca.nAxis.y, pca.nAxis.z);
 
-    const mergeTol = Math.max(0.035, pca.diagonal * 0.055);
-    const overlaps = [];
+    let uMin = Infinity, uMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+    const delta = new THREE.Vector3();
 
-    for (let i = 0; i < n; i++) {
-      for (let j = i + 1; j < n; j++) {
-        const res = this._closestPointsBetweenStrokes(strokes[i], strokes[j]);
-        const threshold = Math.max(mergeTol, (strokes[i].radius + strokes[j].radius) * 1.9);
-        if (res.distance <= threshold) {
-          overlaps.push({
-            strokeA: strokes[i].index,
-            strokeB: strokes[j].index,
-            distance: res.distance,
-            anchor: res.midpoint
-          });
-          const sameScale =
-            Math.max(strokes[i].length, strokes[j].length) /
-              Math.max(0.02, Math.min(strokes[i].length, strokes[j].length)) < 2.2;
-          const overlapCount = this._countClosePoints(strokes[i], strokes[j], threshold * 1.15);
-          if (overlapCount >= 3 && sameScale) {
-            union(i, j);
-          }
-        }
-      }
-    }
+    for (const s of strokes) {
+      s.planeCoords = [];
+      let suMin = Infinity, suMax = -Infinity, svMin = Infinity, svMax = -Infinity;
+      let swAbsSum = 0;
 
-    const groups = new Map();
-    for (let i = 0; i < n; i++) {
-      const r = find(i);
-      if (!groups.has(r)) groups.set(r, []);
-      groups.get(r).push(strokes[i]);
-    }
+      for (const pt of s.resampled) {
+        delta.set(pt.x - origin.x, pt.y - origin.y, pt.z - origin.z);
+        const u = delta.dot(uA);
+        const v = delta.dot(vA);
+        const w = delta.dot(nA);
+        s.planeCoords.push({ u, v, w });
+        swAbsSum += Math.abs(w);
 
-    const clusters = [];
-    let cid = 0;
-    for (const memberStrokes of groups.values()) {
-      const pts = memberStrokes.flatMap(s => s.resampled);
-      const cpca = this._computePCAAndBounds(pts);
-      const avgRadius = memberStrokes.reduce((acc, s) => acc + s.radius, 0) / memberStrokes.length;
-      const dominantColor = memberStrokes[0].color;
-      const anyClosed = memberStrokes.some(s => s.closedLoop);
-
-      clusters.push({
-        clusterId: cid++,
-        strokeIndices: memberStrokes.map(s => s.index),
-        strokeIds: memberStrokes.map(s => s.id),
-        strokes: memberStrokes,
-        bounds: {
-          center: cpca.origin,
-          size: cpca.extents,
-          min: cpca.min,
-          max: cpca.max
-        },
-        pca: cpca,
-        avgRadius,
-        dominantColor,
-        closedLoop: anyClosed,
-        overlaps: overlaps.filter(
-          o => memberStrokes.some(s => s.index === o.strokeA || s.index === o.strokeB)
-        )
-      });
-    }
-
-    return clusters;
-  }
-
-  _closestPointsBetweenStrokes(a, b) {
-    let minD2 = Infinity;
-    let bestA = a.resampled[0];
-    let bestB = b.resampled[0];
-    for (let i = 0; i < a.resampled.length; i += 2) {
-      const pa = a.resampled[i];
-      for (let j = 0; j < b.resampled.length; j += 2) {
-        const pb = b.resampled[j];
-        const d2 = (pa.x - pb.x) ** 2 + (pa.y - pb.y) ** 2 + (pa.z - pb.z) ** 2;
-        if (d2 < minD2) {
-          minD2 = d2;
-          bestA = pa;
-          bestB = pb;
-        }
-      }
-    }
-    return {
-      distance: Math.sqrt(minD2),
-      midpoint: {
-        x: (bestA.x + bestB.x) * 0.5,
-        y: (bestA.y + bestB.y) * 0.5,
-        z: (bestA.z + bestB.z) * 0.5
-      }
-    };
-  }
-
-  _countClosePoints(a, b, tol) {
-    const tol2 = tol * tol;
-    let count = 0;
-    for (let i = 0; i < a.resampled.length; i += 2) {
-      const pa = a.resampled[i];
-      for (let j = 0; j < b.resampled.length; j += 2) {
-        const pb = b.resampled[j];
-        const d2 = (pa.x - pb.x) ** 2 + (pa.y - pb.y) ** 2 + (pa.z - pb.z) ** 2;
-        if (d2 <= tol2) {
-          count++;
-          break;
-        }
-      }
-    }
-    return count;
-  }
-
-  // ---------------------------------------------------------------------------
-  // 5. Gemini 4 Live Query & Grounded Reconciliation
-  // ---------------------------------------------------------------------------
-  async _queryGeminiRecognition(aiClient, strokes, clusters, pca, views) {
-    const imageParts = views.map(v => ({
-      inlineData: { mimeType: v.mimeType || 'image/png', data: v.base64 }
-    }));
-
-    const strokeSummary = strokes.map(s => ({
-      strokeIndex: s.index,
-      color: s.color,
-      radius: Number(s.radius.toFixed(4)),
-      length: Number(s.length.toFixed(3)),
-      closedLoop: s.closedLoop,
-      center: this._roundVec(s.center),
-      size: this._roundVec(s.size),
-      simplifiedPoints: s.simplified.slice(0, 14).map(p => this._roundVecArray(p))
-    }));
-
-    const clusterSummary = clusters.map(c => ({
-      clusterId: c.clusterId,
-      strokeIndices: c.strokeIndices,
-      center: this._roundVec(c.bounds.center),
-      size: this._roundVec(c.bounds.size),
-      closedLoop: c.closedLoop
-    }));
-
-    const prompt = [
-      'STAGE 1 — RECOGNITION & 3D SHAPING.',
-      'Analyze the 4 rendered angles (front, right_side, top, iso_three_quarter) AND the exact 3D stroke telemetry below.',
-      `Global Bounding Center: ${JSON.stringify(this._roundVec(pca.origin))}`,
-      `Global Extents (W,H,D): ${JSON.stringify(this._roundVec(pca.extents))}`,
-      `Planarity (0=3D volumetric, 1=flat): ${pca.planarity.toFixed(3)}`,
-      `Detected Bilateral Symmetry Score: ${pca.symmetryScore.toFixed(3)}`,
-      `Stroke Clusters (${clusters.length}): ${JSON.stringify(clusterSummary)}`,
-      `Strokes (${strokes.length}): ${JSON.stringify(strokeSummary)}`,
-      '',
-      'INSTRUCTIONS:',
-      '1. Identify what object the user drew (any category: animal, character, machine, vehicle, furniture, or unfamiliar object).',
-      '2. Decompose it into coherent 3D structural components in the EXACT world coordinate frame above.',
-      '3. If the drawing is flat (planarity > 0.75) or missing back/depth/symmetric limbs, complete the missing 3D volume, depth thickness, and mirror parts.',
-      '4. Assign matchedStrokeIndices accurately, provide spinePoints and profileRadii for swept/organic parts, and specify blendGroup for organic parts that should fuse smoothly.',
-      '5. You MUST invoke the function tool submit_recognition_blueprint now.'
-    ].join('\n');
-
-    return aiClient.invokeStageTool('submit_recognition_blueprint', prompt, imageParts, 45000);
-  }
-
-  _reconcileAIBlueprint(aiArgs, strokes, clusters, pca, warnings) {
-    const validCategories = ['animal', 'character', 'machine', 'vehicle', 'static'];
-    const category = validCategories.includes(aiArgs.category) ? aiArgs.category : 'static';
-
-    const rawComponents = Array.isArray(aiArgs.components) && aiArgs.components.length > 0
-      ? aiArgs.components
-      : null;
-
-    if (!rawComponents) {
-      warnings.push('Gemini 4 Live returned zero components; falling back to cluster-derived volumetric decomposition.');
-      return this._buildLocalGeometricBlueprint(strokes, clusters, pca, warnings, aiArgs);
-    }
-
-    const components = rawComponents.map((rc, idx) => {
-      const matchedIndices = Array.isArray(rc.matchedStrokeIndices)
-        ? rc.matchedStrokeIndices.filter(i => Number.isInteger(i) && i >= 0 && i < strokes.length)
-        : [];
-
-      const matchedStrokes = matchedIndices.map(i => strokes[i]);
-      const matchedPts = matchedStrokes.flatMap(s => s.resampled);
-
-      let center = this._vecFromArr(rc.centerWorld, pca.origin);
-      let size = this._sizeFromArr(rc.sizeWorld, { x: 0.12, y: 0.12, z: 0.12 });
-      let color = '#cbd5e1';
-      let avgRadius = 0.035;
-
-      if (matchedStrokes.length > 0) {
-        const mpca = this._computePCAAndBounds(matchedPts);
-        color = matchedStrokes[0].color;
-        avgRadius = matchedStrokes.reduce((a, s) => a + s.radius, 0) / matchedStrokes.length;
-        center = {
-          x: THREE.MathUtils.lerp(mpca.origin.x, center.x, 0.25),
-          y: THREE.MathUtils.lerp(mpca.origin.y, center.y, 0.25),
-          z: THREE.MathUtils.lerp(mpca.origin.z, center.z, 0.25)
-        };
-        size = {
-          x: Math.max(mpca.extents.x, size.x * 0.75, avgRadius * 2.2),
-          y: Math.max(mpca.extents.y, size.y * 0.75, avgRadius * 2.2),
-          z: Math.max(mpca.extents.z, size.z * 0.75, avgRadius * 2.2)
-        };
+        if (u < suMin) suMin = u; if (u > suMax) suMax = u;
+        if (v < svMin) svMin = v; if (v > svMax) svMax = v;
+        if (u < uMin) uMin = u; if (u > uMax) uMax = u;
+        if (v < vMin) vMin = v; if (v > vMax) vMax = v;
       }
 
-      let spinePoints = [];
-      if (Array.isArray(rc.spinePoints) && rc.spinePoints.length >= 2) {
-        spinePoints = rc.spinePoints
-          .map(p => this._vecFromArr(p, null))
-          .filter(Boolean);
-      }
-      if (spinePoints.length < 2) {
-        spinePoints = matchedStrokes.length > 0
-          ? this._extractClusterSpine(matchedStrokes, center, size)
-          : this._defaultSpineForBounds(center, size);
-      }
-
-      let profileRadii = [];
-      if (Array.isArray(rc.profileRadii) && rc.profileRadii.length > 0) {
-        profileRadii = spinePoints.map((_, k) => {
-          const srcIdx = Math.min(rc.profileRadii.length - 1, Math.floor((k / Math.max(1, spinePoints.length - 1)) * rc.profileRadii.length));
-          const val = Number(rc.profileRadii[srcIdx]);
-          return Number.isFinite(val) && val > 0.006 ? val : Math.max(0.018, Math.min(size.x, size.z) * 0.35);
-        });
-      } else {
-        const baseR = Math.max(avgRadius * 1.45, Math.min(size.x, size.y, size.z) * 0.35);
-        profileRadii = spinePoints.map((_, k) => {
-          const t = spinePoints.length > 1 ? k / (spinePoints.length - 1) : 0.5;
-          const taper = rc.role === 'limb' || rc.role === 'tail' ? (1.0 - 0.4 * t) : (0.85 + 0.25 * Math.sin(t * Math.PI));
-          return Math.max(0.01, baseR * taper);
-        });
-      }
-
-      const validGen = ['sdf_marching_cubes', 'rmf_loft', 'lathe_revolve', 'bevel_extrude'];
-      const generatorHint = validGen.includes(rc.generatorHint) ? rc.generatorHint : 'sdf_marching_cubes';
-
-      const cleanId = this._sanitizeId(rc.id || `comp_${idx}`);
-      const cleanName = this._sanitizeId(rc.name || `part_${idx}`);
-
-      return {
-        id: cleanId,
-        name: cleanName,
-        role: rc.role || 'core',
-        generatorHint,
-        blendGroup: rc.blendGroup || (category === 'animal' || category === 'character' ? 'organic_body' : ''),
-        symmetryMirror: Boolean(rc.symmetryMirror),
-        bounds: { center, size },
-        spinePoints,
-        profileRadii,
-        superellipseExp: THREE.MathUtils.clamp(Number(rc.superellipseExp) || (category === 'machine' || category === 'vehicle' ? 4.2 : 2.0), 1.4, 8.0),
-        strokeIds: matchedStrokes.map(s => s.id),
-        strokePoints: matchedStrokes.map(s => s.resampled),
-        color,
-        materialHint: rc.materialHint || (category === 'vehicle' || category === 'machine' ? 'painted_metal' : 'organic_skin'),
-        flexibility: THREE.MathUtils.clamp(Number(rc.flexibility) || 0, 0, 1),
-        closedLoop: matchedStrokes.some(s => s.closedLoop),
-        inferred: matchedStrokes.length === 0
+      s.planeBounds = {
+        uMin: suMin, uMax: suMax, vMin: svMin, vMax: svMax,
+        uSpan: Math.max(0.01, suMax - suMin),
+        vSpan: Math.max(0.01, svMax - svMin),
+        area: Math.max(0.0001, (suMax - suMin) * (svMax - svMin)),
+        meanAbsW: swAbsSum / Math.max(1, s.planeCoords.length)
       };
+    }
+
+    const spanU = Math.max(0.05, uMax - uMin);
+    const spanV = Math.max(0.05, vMax - vMin);
+    const maxSpan = Math.max(spanU, spanV);
+
+    // Uniform aspect-preserving normalization into [0.1, 0.9]^2
+    const pad = 0.1;
+    const scale = (1 - 2 * pad) / maxSpan;
+    const uOffset = 0.5 - ((uMin + uMax) * 0.5) * scale;
+    const vOffset = 0.5 - ((vMin + vMax) * 0.5) * scale;
+
+    pca.planeSpan = { uMin, uMax, vMin, vMax, spanU, spanV, maxSpan, scale, uOffset, vOffset };
+
+    for (const s of strokes) {
+      s.uvPoints = s.planeCoords.map(c => ({
+        u: THREE.MathUtils.clamp(c.u * scale + uOffset, 0.02, 0.98),
+        v: THREE.MathUtils.clamp(c.v * scale + vOffset, 0.02, 0.98),
+        w: c.w
+      }));
+    }
+  }
+
+  _buildBlueprintFromAnalysis(strokes, pca, inflationStyle, warnings) {
+    const maxSpan = pca.planeSpan.maxSpan;
+    const byAreaDesc = strokes.slice().sort((a, b) => b.planeBounds.area - a.planeBounds.area);
+    const largest = byAreaDesc[0];
+
+    // Determine whether the drawing has a primary closed/large silhouette suitable for EDT Inflation
+    const hasClosedMain = largest.closedLoop || (strokes.length > 1 && largest.planeBounds.area > (pca.planeSpan.spanU * pca.planeSpan.spanV) * 0.35);
+
+    const silhouetteStrokes = [];
+    const interiorStrokes = [];
+    const appendageStrokes = [];
+
+    if (hasClosedMain) {
+      silhouetteStrokes.push(largest);
+
+      const lb = largest.planeBounds;
+      const margin = maxSpan * 0.045;
+      const outOfPlaneThreshold = Math.max(0.055, maxSpan * 0.16);
+
+      for (let i = 1; i < byAreaDesc.length; i++) {
+        const s = byAreaDesc[i];
+        const sb = s.planeBounds;
+
+        // Check if stroke extends prominently out of the drawing plane (3D appendage)
+        if (s.planeBounds.meanAbsW > outOfPlaneThreshold) {
+          appendageStrokes.push(s);
+          continue;
+        }
+
+        // Check if stroke lies inside (or mostly inside) the primary silhouette bounds
+        const insideU = sb.uMin >= lb.uMin - margin && sb.uMax <= lb.uMax + margin;
+        const insideV = sb.vMin >= lb.vMin - margin && sb.vMax <= lb.vMax + margin;
+        const smallerThanMain = sb.area < lb.area * 0.72;
+
+        if (insideU && insideV && smallerThanMain) {
+          interiorStrokes.push(s);
+        } else {
+          // Part of outer multi-stroke boundary or attached co-planar limb
+          silhouetteStrokes.push(s);
+        }
+      }
+    } else if (strokes.length === 1) {
+      // Single open stroke (e.g., curved banana, horn, stem, wave)
+      silhouetteStrokes.push(largest);
+    } else {
+      // Multiple overlapping open strokes -> check if they form a multi-stroke closed shell or 3D parts
+      for (const s of strokes) {
+        if (s.planeBounds.meanAbsW > Math.max(0.055, maxSpan * 0.18)) {
+          appendageStrokes.push(s);
+        } else {
+          silhouetteStrokes.push(s);
+        }
+      }
+      if (silhouetteStrokes.length === 0) silhouetteStrokes.push(...appendageStrokes.splice(0, 1));
+    }
+
+    // Decide inflation style (hard_bevel vs organic_dome)
+    let resolvedStyle = inflationStyle;
+    if (resolvedStyle === 'auto') {
+      const avgSharp = silhouetteStrokes.reduce((acc, s) => acc + s.cornerSharpness, 0) / silhouetteStrokes.length;
+      resolvedStyle = avgSharp > 0.36 ? 'hard_bevel' : 'organic_dome';
+    }
+
+    const components = [];
+
+    // Primary Component
+    const mainPts = silhouetteStrokes.flatMap(s => s.resampled);
+    const mainBox = new THREE.Box3().setFromPoints(mainPts.map(p => new THREE.Vector3(p.x, p.y, p.z)));
+    const mainCenter = mainBox.getCenter(new THREE.Vector3());
+    const mainSize = mainBox.getSize(new THREE.Vector3());
+
+    const isSingleOpenTube = !hasClosedMain && silhouetteStrokes.length === 1 && !largest.closedLoop;
+    const targetDepth = Math.max(0.04, maxSpan * (resolvedStyle === 'hard_bevel' ? 0.24 : 0.32));
+
+    if (mainSize.z < targetDepth * 0.65 && pca.planarity > 0.65) {
+      mainSize.z = targetDepth;
+    }
+
+    const mainSpine = isSingleOpenTube
+      ? this._resamplePolyline(largest.resampled.map(p => new THREE.Vector3(p.x, p.y, p.z)), 9).map(v => ({ x: v.x, y: v.y, z: v.z }))
+      : this._defaultSpineForBounds(mainCenter, mainSize);
+
+    const baseR = isSingleOpenTube
+      ? Math.max(largest.radius * 1.85, maxSpan * 0.085)
+      : Math.max(0.03, Math.min(mainSize.x, mainSize.y) * 0.38);
+
+    const mainRadii = mainSpine.map((_, k) => {
+      const t = mainSpine.length > 1 ? k / (mainSpine.length - 1) : 0.5;
+      return isSingleOpenTube
+        ? Math.max(0.008, baseR * (0.45 + 0.72 * Math.sin(t * Math.PI)))
+        : baseR;
     });
 
-    const connections = Array.isArray(aiArgs.connections)
-      ? aiArgs.connections
-          .filter(c => c.parentId && c.childId)
-          .map(c => ({
-            parentId: this._sanitizeId(c.parentId),
-            childId: this._sanitizeId(c.childId),
-            jointType: c.jointType || 'fused',
-            anchorWorld: this._vecFromArr(c.anchorWorld, pca.origin)
-          }))
-      : this._inferConnections(components);
+    components.push({
+      id: 'main_body',
+      name: isSingleOpenTube ? 'curved_sculpt' : 'main_silhouette',
+      role: 'core',
+      generatorHint: isSingleOpenTube ? 'rmf_loft' : 'edt_inflate',
+      inflationMode: resolvedStyle,
+      bounds: {
+        center: { x: mainCenter.x, y: mainCenter.y, z: mainCenter.z },
+        size: { x: Math.max(0.03, mainSize.x), y: Math.max(0.03, mainSize.y), z: Math.max(0.03, mainSize.z) }
+      },
+      spinePoints: mainSpine,
+      profileRadii: mainRadii,
+      superellipseExp: resolvedStyle === 'hard_bevel' ? 4.5 : 2.0,
+      strokeIds: silhouetteStrokes.map(s => s.id),
+      strokes: silhouetteStrokes,
+      color: largest.color,
+      materialHint: resolvedStyle === 'hard_bevel' ? 'painted_metal' : 'organic_skin',
+      flexibility: isSingleOpenTube ? 0.25 : 0.0,
+      closedLoop: hasClosedMain
+    });
 
-    return {
-      label: aiArgs.label || 'Reconstructed Object',
-      category,
-      confidence: THREE.MathUtils.clamp(Number(aiArgs.confidence) || 0.78, 0, 1),
-      description: aiArgs.description || '3D object reconstructed from VR air strokes.',
-      estimatedDepthRatio: THREE.MathUtils.clamp(Number(aiArgs.estimatedDepthRatio) || 0.45, 0.15, 1.5),
-      bilateralSymmetry: aiArgs.bilateralSymmetry ?? (pca.symmetryScore > 0.65),
-      principalAxes: pca,
-      components,
-      connections
-    };
-  }
-
-  // ---------------------------------------------------------------------------
-  // 6. Local Geometric Reconstruction Mode (Offline / Non-AI Fallback)
-  // ---------------------------------------------------------------------------
-  _buildLocalGeometricBlueprint(strokes, clusters, pca, warnings, partialAi = null) {
-    const aspectY = pca.extents.y / Math.max(0.05, pca.extents.x);
-    const hasClosedLoops = clusters.some(c => c.closedLoop);
-
-    const components = clusters.map((c, idx) => {
-      const spine = this._extractClusterSpine(c.strokes, c.bounds.center, c.bounds.size);
-      const isLargest = idx === 0 || c.bounds.size.x * c.bounds.size.y >= pca.extents.x * pca.extents.y * 0.25;
-      const thinRatio = Math.max(c.bounds.size.x, c.bounds.size.y, c.bounds.size.z) /
-        Math.max(0.02, Math.min(c.bounds.size.x, c.bounds.size.y, c.bounds.size.z));
-
-      let generatorHint = 'sdf_marching_cubes';
-      if (thinRatio > 3.2 && !c.closedLoop) {
-        generatorHint = 'rmf_loft';
-      } else if (c.closedLoop && c.pca.planarity > 0.85) {
-        generatorHint = 'bevel_extrude';
-      }
-
-      const baseR = Math.max(c.avgRadius * 1.6, Math.min(c.bounds.size.x, c.bounds.size.y, c.bounds.size.z) * 0.34);
-      const profileRadii = spine.map((_, k) => {
-        const t = spine.length > 1 ? k / (spine.length - 1) : 0.5;
-        return Math.max(0.01, baseR * (0.82 + 0.28 * Math.sin(t * Math.PI)));
+    // Out-of-plane 3D Appendages
+    appendageStrokes.forEach((s, idx) => {
+      const spine = this._resamplePolyline(s.resampled.map(p => new THREE.Vector3(p.x, p.y, p.z)), 8)
+        .map(v => ({ x: v.x, y: v.y, z: v.z }));
+      const rBase = Math.max(s.radius * 1.45, 0.016);
+      const radii = spine.map((_, k) => {
+        const t = k / Math.max(1, spine.length - 1);
+        return Math.max(0.007, rBase * (1.0 - 0.35 * t));
       });
 
-      return {
-        id: `cluster_${idx}`,
-        name: isLargest ? 'core_body' : `component_${idx}`,
-        role: isLargest ? 'core' : (thinRatio > 3.0 ? 'limb' : 'prop'),
-        generatorHint,
-        blendGroup: generatorHint === 'sdf_marching_cubes' ? 'local_sdf_union' : '',
-        symmetryMirror: false,
-        bounds: {
-          center: { ...c.bounds.center },
-          size: { ...c.bounds.size }
-        },
+      components.push({
+        id: `appendage_${idx}`,
+        name: `limb_3d_${idx}`,
+        role: s.closedLoop ? 'wheel' : 'limb',
+        generatorHint: s.closedLoop ? 'lathe_revolve' : 'rmf_loft',
+        inflationMode: resolvedStyle,
+        bounds: { center: { ...s.center }, size: { x: Math.max(0.025, s.size.x), y: Math.max(0.025, s.size.y), z: Math.max(0.025, s.size.z) } },
         spinePoints: spine,
-        profileRadii,
-        superellipseExp: 2.2,
-        strokeIds: c.strokeIds,
-        strokePoints: c.strokes.map(s => s.resampled),
-        color: c.dominantColor,
-        materialHint: hasClosedLoops && aspectY < 0.8 ? 'painted_metal' : 'clay_organic',
-        flexibility: thinRatio > 4.0 ? 0.35 : 0.0,
-        closedLoop: c.closedLoop,
-        inferred: false
-      };
+        profileRadii: radii,
+        superellipseExp: 2.0,
+        strokeIds: [s.id],
+        strokes: [s],
+        color: s.color,
+        materialHint: resolvedStyle === 'hard_bevel' ? 'painted_metal' : 'organic_skin',
+        flexibility: s.closedLoop ? 0.0 : 0.35,
+        closedLoop: s.closedLoop
+      });
     });
 
-    if (clusters.length === 1 && pca.planarity > 0.8) {
-      warnings.push('Single planar stroke cluster detected; inflating 3D depth volume mathematically.');
+    if (interiorStrokes.length > 0) {
+      warnings.push(`Preserved ${interiorStrokes.length} interior detail stroke(s) for crisp UV texture & relief projection.`);
     }
+
+    const category = appendageStrokes.length >= 2
+      ? (resolvedStyle === 'hard_bevel' ? 'machine' : 'character')
+      : 'static';
 
     return {
-      label: partialAi?.label || 'Geometric Sketch Object',
-      category: 'static',
-      confidence: 0.65,
-      description: 'Pure geometric decomposition from 3D stroke clusters (Local Mode).',
-      estimatedDepthRatio: 0.45,
-      bilateralSymmetry: pca.symmetryScore > 0.68,
+      label: isSingleOpenTube ? '3D Curved Form' : (interiorStrokes.length > 0 ? 'Detailed 3D Object' : 'Inflated 3D Form'),
+      category,
+      inflationMode: resolvedStyle,
       principalAxes: pca,
       components,
-      connections: this._inferConnections(components)
+      interiorStrokes,
+      connections: components.slice(1).map(c => ({
+        parentId: 'main_body',
+        childId: c.id,
+        jointType: c.role === 'wheel' ? 'wheel_axle' : 'ball',
+        anchorWorld: { ...mainCenter }
+      }))
     };
-  }
-
-  // ---------------------------------------------------------------------------
-  // 7. Missing Depth Completion & Symmetry Mirroring
-  // ---------------------------------------------------------------------------
-  _completeMissingDepthAndMirrors(blueprint, pca, warnings) {
-    const minDepth = Math.max(0.04, Math.max(pca.extents.x, pca.extents.y) * (blueprint.estimatedDepthRatio || 0.35));
-
-    // 1. Inflate flat/planar components so they have genuine 3D volume
-    for (const comp of blueprint.components) {
-      const s = comp.bounds.size;
-      if (s.z < minDepth * 0.45 && pca.planarity > 0.72) {
-        s.z = minDepth * (comp.role === 'core' ? 0.85 : 0.55);
-        warnings.push(`Completed missing Z-depth on "${comp.name}" (${s.z.toFixed(3)}m).`);
-      }
-      s.x = Math.max(0.025, s.x);
-      s.y = Math.max(0.025, s.y);
-      s.z = Math.max(0.025, s.z);
-    }
-
-    // 2. Mirror unilateral components if symmetryMirror is set and no counterpart exists
-    if (blueprint.bilateralSymmetry) {
-      const planeOrigin = new THREE.Vector3(pca.symmetryPlane.point.x, pca.symmetryPlane.point.y, pca.symmetryPlane.point.z);
-      const planeNormal = new THREE.Vector3(pca.symmetryPlane.normal.x, pca.symmetryPlane.normal.y, pca.symmetryPlane.normal.z).normalize();
-
-      const additions = [];
-      for (const comp of blueprint.components) {
-        if (!comp.symmetryMirror) continue;
-        const cPos = new THREE.Vector3(comp.bounds.center.x, comp.bounds.center.y, comp.bounds.center.z);
-        const signed = cPos.clone().sub(planeOrigin).dot(planeNormal);
-        if (Math.abs(signed) < Math.max(comp.bounds.size.x, 0.04) * 0.65) continue;
-
-        const mirrorCenter = cPos.clone().addScaledVector(planeNormal, -2 * signed);
-        const compSizeDiag = Math.hypot(comp.bounds.size.x, comp.bounds.size.y, comp.bounds.size.z);
-
-        const alreadyExists = blueprint.components.some(other => {
-          if (other.id === comp.id) return false;
-          const d = Math.hypot(
-            other.bounds.center.x - mirrorCenter.x,
-            other.bounds.center.y - mirrorCenter.y,
-            other.bounds.center.z - mirrorCenter.z
-          );
-          return d < Math.max(0.08, compSizeDiag * 0.55);
-        });
-        if (alreadyExists) continue;
-
-        const mirrorSpine = comp.spinePoints.map(pt => {
-          const v = new THREE.Vector3(pt.x, pt.y, pt.z);
-          const sd = v.clone().sub(planeOrigin).dot(planeNormal);
-          v.addScaledVector(planeNormal, -2 * sd);
-          return { x: v.x, y: v.y, z: v.z };
-        });
-
-        const mirrorStrokes = (comp.strokePoints || []).map(arr =>
-          arr.map(pt => {
-            const v = new THREE.Vector3(pt.x, pt.y, pt.z);
-            const sd = v.clone().sub(planeOrigin).dot(planeNormal);
-            v.addScaledVector(planeNormal, -2 * sd);
-            return { x: v.x, y: v.y, z: v.z };
-          })
-        );
-
-        additions.push({
-          ...comp,
-          id: `${comp.id}_mirror`,
-          name: comp.name.endsWith('_L')
-            ? comp.name.replace(/_L$/, '_R')
-            : comp.name.endsWith('_R')
-              ? comp.name.replace(/_R$/, '_L')
-              : `${comp.name}_mirror`,
-          symmetryMirror: false,
-          bounds: {
-            center: { x: mirrorCenter.x, y: mirrorCenter.y, z: mirrorCenter.z },
-            size: { ...comp.bounds.size }
-          },
-          spinePoints: mirrorSpine,
-          profileRadii: [...comp.profileRadii],
-          strokePoints: mirrorStrokes,
-          inferred: true
-        });
-      }
-
-      if (additions.length > 0) {
-        blueprint.components.push(...additions);
-        warnings.push(`Added ${additions.length} mirrored symmetric component(s).`);
-      }
-    }
-
-    if (!blueprint.connections || blueprint.connections.length === 0) {
-      blueprint.connections = this._inferConnections(blueprint.components);
-    }
-  }
-
-  _extractClusterSpine(strokes, center, size) {
-    const longest = strokes.slice().sort((a, b) => b.length - a.length)[0];
-    if (longest && longest.resampled.length >= 2) {
-      const vecs = longest.resampled.map(p => new THREE.Vector3(p.x, p.y, p.z));
-      const sampled = this._resamplePolyline(vecs, 7);
-      return sampled.map(v => ({ x: v.x, y: v.y, z: v.z }));
-    }
-    return this._defaultSpineForBounds(center, size);
   }
 
   _defaultSpineForBounds(center, size) {
-    const halfX = size.x * 0.42;
-    const halfY = size.y * 0.42;
-    const halfZ = size.z * 0.42;
-    if (size.y >= size.x && size.y >= size.z) {
+    if (size.y >= size.x) {
       return [
-        { x: center.x, y: center.y - halfY, z: center.z },
+        { x: center.x, y: center.y - size.y * 0.4, z: center.z },
         { x: center.x, y: center.y, z: center.z },
-        { x: center.x, y: center.y + halfY, z: center.z }
-      ];
-    }
-    if (size.z >= size.x) {
-      return [
-        { x: center.x, y: center.y, z: center.z - halfZ },
-        { x: center.x, y: center.y, z: center.z },
-        { x: center.x, y: center.y, z: center.z + halfZ }
+        { x: center.x, y: center.y + size.y * 0.4, z: center.z }
       ];
     }
     return [
-      { x: center.x - halfX, y: center.y, z: center.z },
+      { x: center.x - size.x * 0.4, y: center.y, z: center.z },
       { x: center.x, y: center.y, z: center.z },
-      { x: center.x + halfX, y: center.y, z: center.z }
+      { x: center.x + size.x * 0.4, y: center.y, z: center.z }
     ];
   }
 
-  _inferConnections(components) {
-    if (components.length <= 1) return [];
-    const core = components.find(c => c.role === 'core') || components[0];
-    const connections = [];
-    for (const c of components) {
-      if (c.id === core.id) continue;
-      const anchor = {
-        x: (core.bounds.center.x + c.bounds.center.x) * 0.5,
-        y: (core.bounds.center.y + c.bounds.center.y) * 0.5,
-        z: (core.bounds.center.z + c.bounds.center.z) * 0.5
-      };
-      connections.push({
-        parentId: core.id,
-        childId: c.id,
-        jointType: c.role === 'wheel' ? 'wheel_axle' : (c.role === 'limb' ? 'ball' : 'fused'),
-        anchorWorld: anchor
-      });
-    }
-    return connections;
-  }
-
-  // ---------------------------------------------------------------------------
-  // 8. Validation Gate
-  // ---------------------------------------------------------------------------
   _validateBlueprint(bp) {
-    const errors = [];
-    const warnings = [];
-
-    if (!bp || typeof bp !== 'object') {
-      errors.push('Blueprint is null or invalid.');
+    const errors = [], warnings = [];
+    if (!bp || !Array.isArray(bp.components) || bp.components.length === 0) {
+      errors.push('Blueprint contains zero components.');
       return { valid: false, errors, warnings };
     }
-    if (!Array.isArray(bp.components) || bp.components.length === 0) {
-      errors.push('Blueprint contains zero reconstructible components.');
-      return { valid: false, errors, warnings };
-    }
-
-    const seenIds = new Set();
-    for (const comp of bp.components) {
-      if (!comp.id || seenIds.has(comp.id)) {
-        comp.id = `${comp.id || 'part'}_${seenIds.size}`;
-      }
-      seenIds.add(comp.id);
-
-      const c = comp.bounds?.center;
-      const s = comp.bounds?.size;
-      if (!this._isFiniteVec(c) || !this._isFiniteVec(s)) {
-        errors.push(`Component "${comp.name}" has non-finite bounds.`);
-        continue;
-      }
-      if (s.x <= 0 || s.y <= 0 || s.z <= 0) {
-        errors.push(`Component "${comp.name}" has zero or negative volume extents.`);
-        continue;
-      }
-      if (!Array.isArray(comp.spinePoints) || comp.spinePoints.length < 2) {
-        errors.push(`Component "${comp.name}" lacks a valid 3D spine (>=2 points).`);
-        continue;
-      }
-      for (const sp of comp.spinePoints) {
-        if (!this._isFiniteVec(sp)) {
-          errors.push(`Component "${comp.name}" contains NaN/Infinity in spinePoints.`);
-          break;
-        }
-      }
-      if (!Array.isArray(comp.profileRadii) || comp.profileRadii.length !== comp.spinePoints.length) {
-        warnings.push(`Normalized profileRadii length for "${comp.name}".`);
-        const fallbackR = Math.max(0.012, Math.min(s.x, s.y, s.z) * 0.3);
-        comp.profileRadii = comp.spinePoints.map((_, i) => comp.profileRadii?.[i] || fallbackR);
+    for (const c of bp.components) {
+      if (!c.bounds?.center || !c.bounds?.size || !Array.isArray(c.spinePoints) || c.spinePoints.length < 2) {
+        errors.push(`Component "${c.name}" has invalid bounds or spine.`);
       }
     }
-
     return { valid: errors.length === 0, errors, warnings };
-  }
-
-  // ---------------------------------------------------------------------------
-  // Utility Helpers
-  // ---------------------------------------------------------------------------
-  _sanitizeId(str) {
-    const clean = String(str || 'part').trim().replace(/[^a-zA-Z0-9_-]+/g, '_');
-    return clean || 'part';
-  }
-
-  _isFiniteVec(v) {
-    return v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
-  }
-
-  _vecFromArr(arr, fallback) {
-    if (Array.isArray(arr) && arr.length >= 3 &&
-      Number.isFinite(arr[0]) && Number.isFinite(arr[1]) && Number.isFinite(arr[2])) {
-      return { x: Number(arr[0]), y: Number(arr[1]), z: Number(arr[2]) };
-    }
-    return fallback ? { ...fallback } : null;
-  }
-
-  _sizeFromArr(arr, fallback) {
-    if (Array.isArray(arr) && arr.length >= 3 &&
-      Number.isFinite(arr[0]) && Number.isFinite(arr[1]) && Number.isFinite(arr[2])) {
-      return {
-        x: Math.max(0.02, Math.abs(Number(arr[0]))),
-        y: Math.max(0.02, Math.abs(Number(arr[1]))),
-        z: Math.max(0.02, Math.abs(Number(arr[2])))
-      };
-    }
-    return { ...fallback };
-  }
-
-  _roundVec(v) {
-    return {
-      x: Number(v.x.toFixed(3)),
-      y: Number(v.y.toFixed(3)),
-      z: Number(v.z.toFixed(3))
-    };
-  }
-
-  _roundVecArray(v) {
-    return [Number(v.x.toFixed(3)), Number(v.y.toFixed(3)), Number(v.z.toFixed(3))];
   }
 }

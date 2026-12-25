@@ -1,13 +1,13 @@
 import * as THREE from 'three';
 
-const yieldFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const yieldXR = () => new Promise(resolve => setTimeout(resolve, 0));
 
 /**
  * RefiningEngine (Stage 3 — Refinement)
  * ---------------------------------------
- * Upgrades Stage 2 base manifold geometry with curved subdivision,
- * procedural 3D micro-detail displacement, stroke color projection,
- * clean padded UV unwrapping, and procedural PBR texture maps.
+ * Projects outer stroke colors and interior detail strokes cleanly onto
+ * matching Front/Back UV textures (Albedo, Sobel Normal Relief, Roughness)
+ * with zero random vertex noise so silhouettes remain sharp and realistic.
  */
 export class RefiningEngine {
   constructor() {
@@ -15,181 +15,83 @@ export class RefiningEngine {
     this.stageName = 'Refinement';
   }
 
-  getToolDeclaration() {
-    return {
-      name: 'submit_refinement_plan',
-      description:
-        'Specify fine surface detailing, anatomical/structural refinement, surface imperfections, and PBR material recipes for each reconstructed 3D part.',
-      parameters: {
-        type: 'OBJECT',
-        properties: {
-          styleSummary: {
-            type: 'STRING',
-            description: 'Overall realistic material and surface detailing strategy.'
-          },
-          partMaterials: {
-            type: 'ARRAY',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                partId: { type: 'STRING' },
-                materialType: {
-                  type: 'STRING',
-                  enum: [
-                    'organic_skin',
-                    'scales',
-                    'fur_feathers',
-                    'painted_metal',
-                    'brushed_metal',
-                    'wood',
-                    'stone_clay',
-                    'rubber',
-                    'ceramic_glass',
-                    'fabric'
-                  ]
-                },
-                primaryHex: { type: 'STRING', description: 'Hex albedo color like #3a6ea5.' },
-                secondaryHex: { type: 'STRING', description: 'Accent/cavity/mottling hex color.' },
-                detailPattern: {
-                  type: 'STRING',
-                  enum: ['cellular_scales', 'organic_pores', 'panel_seams', 'anisotropic_grain', 'hammered_pitting', 'smooth']
-                },
-                displacementScale: {
-                  type: 'NUMBER',
-                  description: 'Physical surface relief depth in meters (0.0 to 0.008).'
-                },
-                roughnessBase: { type: 'NUMBER', description: '0.08 to 0.95' },
-                metalnessBase: { type: 'NUMBER', description: '0.0 to 1.0' },
-                clearcoat: { type: 'NUMBER', description: '0.0 to 1.0 (cars, ceramic, wet eyes/shells)' },
-                sheen: { type: 'NUMBER', description: '0.0 to 1.0 (fur, feathers, fabric)' },
-                wearImperfections: { type: 'NUMBER', description: '0.0 to 1.0 edge wear, scratches & cavity dirt.' },
-                subdivide: { type: 'BOOLEAN', description: 'True to apply curved subdivision before micro-detailing.' }
-              },
-              required: ['partId', 'materialType', 'roughnessBase', 'metalnessBase']
-            }
-          }
-        },
-        required: ['partMaterials']
-      }
-    };
-  }
-
-  // ---------------------------------------------------------------------------
-  // Main Entry Point
-  // ---------------------------------------------------------------------------
   async process(input, context = {}) {
     const warnings = [];
     const errors = [];
     const onProgress = context.onProgress || (() => {});
 
     try {
-      const {
-        asset,
-        blueprint,
-        strokes = [],
-        aiClient = null,
-        mode = 'gemini4-live',
-        textureSize = 256
-      } = input || {};
-
+      const { asset, blueprint } = input || {};
       if (!asset || !Array.isArray(asset.parts) || asset.parts.length === 0) {
         errors.push('Invalid ReconstructedAsset supplied to RefiningEngine.');
         return this._fail(errors, warnings);
       }
 
-      let aiMaterialMap = new Map();
-      if (mode === 'gemini4-live') {
-        if (!aiClient) {
-          errors.push('Gemini 4 Live client missing in gemini4-live mode.');
-          return this._fail(errors, warnings);
-        }
-        onProgress(0.1, 'Stage 3/5 — Querying Gemini 4 Live for PBR & surface detail specs...');
-        try {
-          const res = await this._queryGeminiRefinementPlan(aiClient, asset, blueprint);
-          const list = res?.args?.partMaterials || [];
-          for (const item of list) {
-            if (item.partId) aiMaterialMap.set(item.partId, item);
-          }
-        } catch (aiErr) {
-          warnings.push(`Gemini 4 Live Stage 3 tool skipped (${aiErr.message}); deriving PBR maps from Stage 1 material hints.`);
-        }
-      }
+      onProgress(0.15, 'Stage 3/5 — Synthesizing Front/Back UV color & relief maps...');
+      const pca = blueprint.principalAxes;
+      const interiorStrokes = blueprint.interiorStrokes || [];
+      const isHardBevel = blueprint.inflationMode === 'hard_bevel';
 
-      const strokeSamples = this._buildStrokeColorSamples(strokes);
-      const textureCache = new Map();
-
+      let materialsBuilt = 0;
       let totalVertices = 0;
       let totalTriangles = 0;
-      let materialsBuilt = 0;
 
       for (let i = 0; i < asset.parts.length; i++) {
         const part = asset.parts[i];
-        const basePct = 0.18 + (i / asset.parts.length) * 0.72;
-        onProgress(basePct, `Stage 3/5 — Refining "${part.name}" topology & PBR maps...`);
+        onProgress(
+          0.25 + (i / asset.parts.length) * 0.62,
+          `Stage 3/5 — Refining "${part.name}" materials & relief...`
+        );
 
-        const spec = this._resolveMaterialSpec(part, blueprint, aiMaterialMap.get(part.id));
-
-        let geo = part.geometry;
-        const triCount = (geo.getIndex()?.count || 0) / 3;
-        if (spec.subdivide && triCount > 0 && triCount < 4200) {
-          geo = this._curvedMidpointSubdivide(geo);
-          await yieldFrame();
-        }
-
-        if (spec.displacementScale > 0.0001) {
-          this._applyProceduralDisplacement(geo, spec);
-        }
-
+        const geo = part.geometry;
         geo.computeVertexNormals();
-        const vertexColorData = this._computeCurvatureAndStrokeColors(geo, spec, strokeSamples);
-
-        const unwrappedGeo = this._unwrapTriplanarAtlasUVs(geo, vertexColorData);
-        geo.dispose();
-        await yieldFrame();
-
-        const cacheKey = `${spec.materialType}_${spec.detailPattern}_${spec.primaryHex}_${spec.secondaryHex}_${Math.round(spec.wearImperfections * 10)}_${textureSize}`;
-        let maps = textureCache.get(cacheKey);
-        if (!maps) {
-          maps = await this._generatePBRTextureSet(spec, textureSize);
-          textureCache.set(cacheKey, maps);
+        if (geo.getIndex() && geo.getAttribute('uv')) {
+          geo.computeTangents();
+          this._sanitizeTangents(geo);
         }
+
+        const primaryColor = part.componentRef?.color || '#38bdf8';
+        const partStrokes = part.componentRef?.strokes || [];
+        const isMainBody = part.id === 'main_body';
+
+        const maps = this._synthesizeProjectedPBRMaps({
+          primaryColor,
+          outerStrokes: partStrokes,
+          interiorStrokes: isMainBody ? interiorStrokes : [],
+          planeScale: pca?.planeSpan?.scale || 1.0,
+          isHardBevel
+        });
 
         const pbrMat = new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(0xffffff),
-          vertexColors: true,
           map: maps.map,
           normalMap: maps.normalMap,
-          normalScale: new THREE.Vector2(spec.normalStrength, spec.normalStrength),
+          normalScale: new THREE.Vector2(0.85, 0.85),
           roughnessMap: maps.roughnessMap,
-          roughness: spec.roughnessBase,
-          metalnessMap: maps.metalnessMap,
-          metalness: spec.metalnessBase,
-          clearcoat: spec.clearcoat,
-          clearcoatRoughness: 0.14,
-          sheen: spec.sheen,
-          sheenRoughness: 0.72,
-          sheenColor: new THREE.Color(spec.secondaryHex)
+          roughness: isHardBevel ? 0.34 : 0.46,
+          metalness: isHardBevel ? 0.14 : 0.04,
+          clearcoat: isHardBevel ? 0.42 : 0.18,
+          clearcoatRoughness: 0.18
         });
 
         if (part.mesh.material) part.mesh.material.dispose();
         part.mesh.material = pbrMat;
-        part.mesh.geometry = unwrappedGeo;
-        part.geometry = unwrappedGeo;
-        part.materialSpec = spec;
-        part.bounds = unwrappedGeo.boundingBox.clone();
-        part.vertexCount = unwrappedGeo.getAttribute('position').count;
-        part.triangleCount = Math.floor((unwrappedGeo.getIndex()?.count || unwrappedGeo.getAttribute('position').count) / 3);
+        part.materialSpec = {
+          materialType: isHardBevel ? 'painted_hard_surface' : 'smooth_sculpt',
+          primaryHex: primaryColor
+        };
 
+        part.bounds = geo.boundingBox ? geo.boundingBox.clone() : new THREE.Box3().setFromObject(part.mesh);
         totalVertices += part.vertexCount;
         totalTriangles += part.triangleCount;
         materialsBuilt++;
-        await yieldFrame();
+        await yieldXR();
       }
 
       asset.totalVertices = totalVertices;
       asset.totalTriangles = totalTriangles;
 
-      onProgress(0.95, 'Stage 3/5 — Validating UVs, normals, tangents & PBR textures...');
+      onProgress(0.92, 'Stage 3/5 — Validating UVs, tangents & PBR maps...');
       const validation = this._validateRefinedAsset(asset);
       warnings.push(...validation.warnings);
       if (!validation.valid) {
@@ -197,7 +99,7 @@ export class RefiningEngine {
         return this._fail(errors, warnings);
       }
 
-      onProgress(1.0, 'Stage 3/5 — Refinement & PBR synthesis complete.');
+      onProgress(1.0, 'Stage 3/5 — Clean PBR & interior detail projection complete.');
       return {
         ok: true,
         stage: this.stage,
@@ -206,8 +108,7 @@ export class RefiningEngine {
         metrics: {
           totalVertices,
           totalTriangles,
-          materialsBuilt,
-          textureSetsGenerated: textureCache.size
+          materialsBuilt
         },
         warnings,
         errors
@@ -230,445 +131,162 @@ export class RefiningEngine {
     };
   }
 
-  async _queryGeminiRefinementPlan(aiClient, asset, blueprint) {
-    const partSummaries = asset.parts.map(p => ({
-      partId: p.id,
-      name: p.name,
-      role: p.role,
-      color: p.componentRef?.color,
-      materialHint: p.componentRef?.materialHint,
-      triangles: p.triangleCount
-    }));
-
-    const prompt = [
-      'STAGE 3 — SURFACE REFINEMENT, DETAILING & PBR MATERIALS.',
-      `Object: "${blueprint.label}" (${blueprint.category}) — ${blueprint.description}`,
-      `Reconstructed Parts: ${JSON.stringify(partSummaries)}`,
-      '',
-      'Provide realistic PBR material recipes, anatomical/structural detail patterns, surface imperfections, and displacement scales per partId.',
-      'Invoke submit_refinement_plan with valid JSON arguments now.'
-    ].join('\n');
-
-    return aiClient.invokeStageTool('submit_refinement_plan', prompt, [], 25000);
-  }
-
   // ---------------------------------------------------------------------------
-  // Material Recipe Resolution
+  // Projected Front/Back Albedo + Interior Relief Heightmap -> Sobel Normal & Roughness
   // ---------------------------------------------------------------------------
-  _resolveMaterialSpec(part, blueprint, aiMat = null) {
-    const hint = (part.componentRef?.materialHint || '').toLowerCase();
-    const cat = blueprint.category || 'static';
-    const baseHex = aiMat?.primaryHex || part.componentRef?.color || '#94a3b8';
-    const baseCol = new THREE.Color(baseHex);
-    const secCol = aiMat?.secondaryHex
-      ? new THREE.Color(aiMat.secondaryHex)
-      : baseCol.clone().offsetHSL(0.02, -0.08, -0.14);
-
-    let materialType = aiMat?.materialType;
-    if (!materialType) {
-      if (part.role === 'wheel' || hint.includes('rubber')) materialType = 'rubber';
-      else if (hint.includes('scale')) materialType = 'scales';
-      else if (hint.includes('fur') || hint.includes('feather')) materialType = 'fur_feathers';
-      else if (hint.includes('wood')) materialType = 'wood';
-      else if (hint.includes('steel') || hint.includes('chrome')) materialType = 'brushed_metal';
-      else if (hint.includes('metal') || cat === 'vehicle' || cat === 'machine') materialType = 'painted_metal';
-      else if (hint.includes('glass') || hint.includes('ceramic')) materialType = 'ceramic_glass';
-      else if (cat === 'animal' || cat === 'character') materialType = 'organic_skin';
-      else materialType = 'stone_clay';
-    }
-
-    const defaults = {
-      organic_skin:   { rough: 0.58, metal: 0.0, coat: 0.08, sheen: 0.12, pattern: 'organic_pores', disp: 0.0022, norm: 0.85 },
-      scales:         { rough: 0.42, metal: 0.05, coat: 0.25, sheen: 0.0,  pattern: 'cellular_scales', disp: 0.0042, norm: 1.15 },
-      fur_feathers:   { rough: 0.84, metal: 0.0, coat: 0.0,  sheen: 0.65, pattern: 'anisotropic_grain', disp: 0.0032, norm: 0.95 },
-      painted_metal:  { rough: 0.28, metal: 0.45, coat: 0.72, sheen: 0.0,  pattern: 'panel_seams', disp: 0.0018, norm: 0.8 },
-      brushed_metal:  { rough: 0.34, metal: 0.88, coat: 0.15, sheen: 0.0,  pattern: 'anisotropic_grain', disp: 0.0012, norm: 0.85 },
-      wood:           { rough: 0.68, metal: 0.0, coat: 0.12, sheen: 0.0,  pattern: 'anisotropic_grain', disp: 0.0025, norm: 0.95 },
-      stone_clay:     { rough: 0.82, metal: 0.02, coat: 0.0,  sheen: 0.0,  pattern: 'hammered_pitting', disp: 0.0035, norm: 1.05 },
-      rubber:         { rough: 0.86, metal: 0.0, coat: 0.0,  sheen: 0.0,  pattern: 'hammered_pitting', disp: 0.002, norm: 0.9 },
-      ceramic_glass:  { rough: 0.14, metal: 0.05, coat: 0.9,  sheen: 0.0,  pattern: 'smooth', disp: 0.0005, norm: 0.4 },
-      fabric:         { rough: 0.9,  metal: 0.0, coat: 0.0,  sheen: 0.55, pattern: 'anisotropic_grain', disp: 0.0018, norm: 0.85 }
-    }[materialType] || { rough: 0.6, metal: 0.05, coat: 0.1, sheen: 0.0, pattern: 'organic_pores', disp: 0.002, norm: 0.8 };
-
-    const bSize = part.bounds?.getSize(new THREE.Vector3()) || new THREE.Vector3(0.3, 0.3, 0.3);
-    const maxDim = Math.max(0.08, bSize.x, bSize.y, bSize.z);
-    const maxSafeDisp = maxDim * 0.022;
-
-    return {
-      materialType,
-      primaryHex: `#${baseCol.getHexString()}`,
-      secondaryHex: `#${secCol.getHexString()}`,
-      detailPattern: aiMat?.detailPattern || defaults.pattern,
-      displacementScale: THREE.MathUtils.clamp(Number(aiMat?.displacementScale ?? defaults.disp), 0, maxSafeDisp),
-      roughnessBase: THREE.MathUtils.clamp(Number(aiMat?.roughnessBase ?? defaults.rough), 0.08, 0.96),
-      metalnessBase: THREE.MathUtils.clamp(Number(aiMat?.metalnessBase ?? defaults.metal), 0.0, 1.0),
-      clearcoat: THREE.MathUtils.clamp(Number(aiMat?.clearcoat ?? defaults.coat), 0.0, 1.0),
-      sheen: THREE.MathUtils.clamp(Number(aiMat?.sheen ?? defaults.sheen), 0.0, 1.0),
-      wearImperfections: THREE.MathUtils.clamp(Number(aiMat?.wearImperfections ?? 0.45), 0.0, 1.0),
-      normalStrength: defaults.norm,
-      subdivide: aiMat?.subdivide ?? (part.triangleCount < 3500)
-    };
-  }
-
-  // ---------------------------------------------------------------------------
-  // 1. Curved Phong / PN-Triangle Midpoint Subdivision
-  // ---------------------------------------------------------------------------
-  _curvedMidpointSubdivide(geometry) {
-    geometry.computeVertexNormals();
-    const pos = geometry.getAttribute('position');
-    const norm = geometry.getAttribute('normal');
-    const idx = geometry.getIndex();
-    if (!pos || !norm || !idx) return geometry;
-
-    const newVerts = Array.from(pos.array);
-    const edgeMidCache = new Map();
-
-    const pA = new THREE.Vector3(), pB = new THREE.Vector3();
-    const nA = new THREE.Vector3(), nB = new THREE.Vector3();
-    const edge = new THREE.Vector3();
-
-    const getMidpoint = (iA, iB) => {
-      const key = iA < iB ? `${iA}_${iB}` : `${iB}_${iA}`;
-      const cached = edgeMidCache.get(key);
-      if (cached !== undefined) return cached;
-
-      pA.fromBufferAttribute(pos, iA);
-      pB.fromBufferAttribute(pos, iB);
-      nA.fromBufferAttribute(norm, iA).normalize();
-      nB.fromBufferAttribute(norm, iB).normalize();
-
-      edge.subVectors(pB, pA);
-      const projA = pA.clone().add(edge.clone().multiplyScalar(0.5)).addScaledVector(nA, -0.5 * edge.dot(nA));
-      const projB = pB.clone().add(edge.clone().multiplyScalar(-0.5)).addScaledVector(nB, 0.5 * edge.dot(nB));
-      const linearMid = pA.clone().lerp(pB, 0.5);
-      const curvedMid = projA.lerp(projB, 0.5);
-      const finalMid = linearMid.lerp(curvedMid, 0.55);
-
-      const newIdx = newVerts.length / 3;
-      newVerts.push(finalMid.x, finalMid.y, finalMid.z);
-      edgeMidCache.set(key, newIdx);
-      return newIdx;
-    };
-
-    const newIndices = [];
-    const arr = idx.array;
-    for (let t = 0; t + 2 < arr.length; t += 3) {
-      const a = arr[t], b = arr[t + 1], c = arr[t + 2];
-      const mab = getMidpoint(a, b), mbc = getMidpoint(b, c), mca = getMidpoint(c, a);
-      newIndices.push(a, mab, mca, mab, b, mbc, mca, mbc, c, mab, mbc, mca);
-    }
-
-    const out = new THREE.BufferGeometry();
-    out.setAttribute('position', new THREE.Float32BufferAttribute(newVerts, 3));
-    out.setIndex(newIndices);
-    out.computeVertexNormals();
-    out.computeBoundingBox();
-    out.computeBoundingSphere();
-    return out;
-  }
-
-  // ---------------------------------------------------------------------------
-  // 2. 3D Procedural Micro-Displacement
-  // ---------------------------------------------------------------------------
-  _applyProceduralDisplacement(geometry, spec) {
-    const pos = geometry.getAttribute('position');
-    const norm = geometry.getAttribute('normal');
-    if (!pos || !norm) return;
-
-    const scale = spec.displacementScale;
-    const freq = spec.detailPattern === 'cellular_scales' ? 28.0 : spec.detailPattern === 'panel_seams' ? 12.0 : 22.0;
-
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-      const nx = norm.getX(i), ny = norm.getY(i), nz = norm.getZ(i);
-
-      let disp = 0;
-      if (spec.detailPattern === 'cellular_scales') {
-        disp = (0.5 - this._worley3D(x * freq, y * freq, z * freq)) * 1.4;
-      } else if (spec.detailPattern === 'panel_seams') {
-        const gx = Math.abs((x * freq) - Math.round(x * freq));
-        const gy = Math.abs((y * freq) - Math.round(y * freq));
-        disp = Math.min(gx, gy) < 0.06 ? -0.85 : 0.12 * this._fbm3D(x * 8, y * 8, z * 8);
-      } else if (spec.detailPattern === 'anisotropic_grain') {
-        disp = (this._fbm3D(x * freq * 0.4, y * freq * 2.2, z * freq * 0.4) - 0.5) * 1.1;
-      } else {
-        disp = (this._fbm3D(x * freq, y * freq, z * freq) - 0.5) * 1.2;
-      }
-
-      pos.setXYZ(i, x + nx * disp * scale, y + ny * disp * scale, z + nz * disp * scale);
-    }
-
-    pos.needsUpdate = true;
-    geometry.computeBoundingBox();
-    geometry.computeBoundingSphere();
-  }
-
-  // ---------------------------------------------------------------------------
-  // 3. Curvature Ambient Occlusion & Stroke Color Projection
-  // ---------------------------------------------------------------------------
-  _buildStrokeColorSamples(strokes) {
-    const samples = [];
-    for (const s of strokes) {
-      if (!s.points?.length) continue;
-      const col = new THREE.Color(s.color || '#ffffff');
-      const stride = Math.max(1, Math.floor(s.points.length / 18));
-      for (let i = 0; i < s.points.length; i += stride) {
-        const p = s.points[i];
-        samples.push({ x: p.x, y: p.y, z: p.z, r: col.r, g: col.g, b: col.b });
-      }
-    }
-    return samples;
-  }
-
-  _computeCurvatureAndStrokeColors(geometry, spec, strokeSamples) {
-    const pos = geometry.getAttribute('position');
-    const norm = geometry.getAttribute('normal');
-    const idx = geometry.getIndex();
-    const count = pos.count;
-
-    const neighbors = Array.from({ length: count }, () => []);
-    if (idx) {
-      const arr = idx.array;
-      for (let t = 0; t + 2 < arr.length; t += 3) {
-        const a = arr[t], b = arr[t + 1], c = arr[t + 2];
-        neighbors[a].push(b, c);
-        neighbors[b].push(a, c);
-        neighbors[c].push(a, b);
-      }
-    }
-
-    const baseCol = new THREE.Color(spec.primaryHex);
-    const secCol = new THREE.Color(spec.secondaryHex);
-    const outColors = new Float32Array(count * 3);
-    const wear = spec.wearImperfections;
-
-    for (let i = 0; i < count; i++) {
-      const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
-      const nx = norm.getX(i), ny = norm.getY(i), nz = norm.getZ(i);
-
-      let curvature = 0;
-      const nbrs = neighbors[i];
-      if (nbrs.length > 0) {
-        let sumProj = 0, sumLen = 0;
-        for (let k = 0; k < nbrs.length; k++) {
-          const j = nbrs[k];
-          const dx = pos.getX(j) - vx, dy = pos.getY(j) - vy, dz = pos.getZ(j) - vz;
-          const len = Math.hypot(dx, dy, dz);
-          if (len > 1e-6) { sumProj += (dx * nx + dy * ny + dz * nz) / len; sumLen++; }
-        }
-        if (sumLen > 0) curvature = sumProj / sumLen;
-      }
-
-      const ao = THREE.MathUtils.clamp(1.0 - Math.max(0, curvature) * (1.2 + wear * 1.1), 0.42, 1.0);
-      const edgeHighlight = THREE.MathUtils.clamp(Math.max(0, -curvature) * wear * 0.45, 0, 0.28);
-
-      let r = THREE.MathUtils.lerp(baseCol.r, secCol.r, Math.max(0, curvature) * 0.6);
-      let g = THREE.MathUtils.lerp(baseCol.g, secCol.g, Math.max(0, curvature) * 0.6);
-      let b = THREE.MathUtils.lerp(baseCol.b, secCol.b, Math.max(0, curvature) * 0.6);
-
-      if (strokeSamples.length > 0) {
-        let wSum = 0, sr = 0, sg = 0, sb = 0, minD2 = Infinity;
-        for (let s = 0; s < strokeSamples.length; s++) {
-          const sp = strokeSamples[s];
-          const d2 = (vx - sp.x) ** 2 + (vy - sp.y) ** 2 + (vz - sp.z) ** 2;
-          if (d2 < minD2) minD2 = d2;
-          const influence = 1 / (d2 + 0.0025);
-          wSum += influence; sr += sp.r * influence; sg += sp.g * influence; sb += sp.b * influence;
-        }
-        if (wSum > 0 && minD2 < 0.09) {
-          const blend = THREE.MathUtils.clamp(1 - Math.sqrt(minD2) / 0.3, 0.15, 0.72);
-          r = THREE.MathUtils.lerp(r, sr / wSum, blend);
-          g = THREE.MathUtils.lerp(g, sg / wSum, blend);
-          b = THREE.MathUtils.lerp(b, sb / wSum, blend);
-        }
-      }
-
-      const i3 = i * 3;
-      outColors[i3] = THREE.MathUtils.clamp(r * ao + edgeHighlight, 0, 1);
-      outColors[i3 + 1] = THREE.MathUtils.clamp(g * ao + edgeHighlight, 0, 1);
-      outColors[i3 + 2] = THREE.MathUtils.clamp(b * ao + edgeHighlight, 0, 1);
-    }
-
-    return outColors;
-  }
-
-  // ---------------------------------------------------------------------------
-  // 4. Padded 6-Chart Triplanar UV Atlas Unwrapping + Safe Tangents
-  // ---------------------------------------------------------------------------
-  _unwrapTriplanarAtlasUVs(geometry, vertexColors) {
-    const pos = geometry.getAttribute('position');
-    const norm = geometry.getAttribute('normal');
-    const idx = geometry.getIndex();
-    geometry.computeBoundingBox();
-    const box = geometry.boundingBox, min = box.min, size = box.getSize(new THREE.Vector3());
-    const invX = 1 / Math.max(0.02, size.x), invY = 1 / Math.max(0.02, size.y), invZ = 1 / Math.max(0.02, size.z);
-
-    const tileW = 1 / 3, tileH = 1 / 2, pad = 0.015;
-
-    const getChartId = (nx, ny, nz) => {
-      const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
-      if (ax >= ay && ax >= az) return nx >= 0 ? 0 : 1;
-      if (ay >= ax && ay >= az) return ny >= 0 ? 2 : 3;
-      return nz >= 0 ? 4 : 5;
-    };
-
-    const projectUV = (chart, vx, vy, vz) => {
-      const nx = THREE.MathUtils.clamp((vx - min.x) * invX, 0, 1);
-      const ny = THREE.MathUtils.clamp((vy - min.y) * invY, 0, 1);
-      const nz = THREE.MathUtils.clamp((vz - min.z) * invZ, 0, 1);
-
-      let u = 0, v = 0;
-      if (chart === 0) { u = nz; v = ny; }
-      else if (chart === 1) { u = 1 - nz; v = ny; }
-      else if (chart === 2) { u = nx; v = nz; }
-      else if (chart === 3) { u = nx; v = 1 - nz; }
-      else if (chart === 4) { u = nx; v = ny; }
-      else { u = 1 - nx; v = ny; }
-
-      const col = chart % 3, row = Math.floor(chart / 3);
-      return [col * tileW + pad + u * (tileW - pad * 2), row * tileH + pad + v * (tileH - pad * 2)];
-    };
-
-    const arr = idx ? idx.array : Array.from({ length: pos.count }, (_, i) => i);
-    const outPos = [], outNorm = [], outUV = [], outCol = [], outIndices = [];
-    const splitVertCache = new Map();
-
-    const getSplitVertex = (origIdx, chartId) => {
-      const key = `${origIdx}_${chartId}`;
-      const cached = splitVertCache.get(key);
-      if (cached !== undefined) return cached;
-
-      const vx = pos.getX(origIdx), vy = pos.getY(origIdx), vz = pos.getZ(origIdx);
-      const nx = norm.getX(origIdx), ny = norm.getY(origIdx), nz = norm.getZ(origIdx);
-      const [u, v] = projectUV(chartId, vx, vy, vz);
-
-      const newIdx = outPos.length / 3;
-      outPos.push(vx, vy, vz);
-      outNorm.push(nx, ny, nz);
-      outUV.push(u, v);
-
-      const c3 = origIdx * 3;
-      outCol.push(vertexColors[c3], vertexColors[c3 + 1], vertexColors[c3 + 2]);
-      splitVertCache.set(key, newIdx);
-      return newIdx;
-    };
-
-    for (let t = 0; t + 2 < arr.length; t += 3) {
-      const ia = arr[t], ib = arr[t + 1], ic = arr[t + 2];
-      const fnx = norm.getX(ia) + norm.getX(ib) + norm.getX(ic);
-      const fny = norm.getY(ia) + norm.getY(ib) + norm.getY(ic);
-      const fnz = norm.getZ(ia) + norm.getZ(ib) + norm.getZ(ic);
-      const chart = getChartId(fnx, fny, fnz);
-      outIndices.push(getSplitVertex(ia, chart), getSplitVertex(ib, chart), getSplitVertex(ic, chart));
-    }
-
-    const outGeo = new THREE.BufferGeometry();
-    outGeo.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
-    outGeo.setAttribute('normal', new THREE.Float32BufferAttribute(outNorm, 3));
-    outGeo.setAttribute('uv', new THREE.Float32BufferAttribute(outUV, 2));
-    outGeo.setAttribute('color', new THREE.Float32BufferAttribute(outCol, 3));
-    outGeo.setIndex(outIndices);
-    outGeo.computeTangents();
-
-    const tan = outGeo.getAttribute('tangent');
-    if (tan) {
-      for (let i = 0; i < tan.count; i++) {
-        if (!Number.isFinite(tan.getX(i)) || !Number.isFinite(tan.getY(i)) || !Number.isFinite(tan.getZ(i))) {
-          tan.setXYZW(i, 1, 0, 0, 1);
-        }
-      }
-      tan.needsUpdate = true;
-    }
-
-    outGeo.computeBoundingBox();
-    outGeo.computeBoundingSphere();
-    return outGeo;
-  }
-
-  // ---------------------------------------------------------------------------
-  // 5. Async Chunked Procedural PBR Texture Synthesis
-  // ---------------------------------------------------------------------------
-  async _generatePBRTextureSet(spec, size = 256) {
-    const heightField = new Float32Array(size * size);
+  _synthesizeProjectedPBRMaps({ primaryColor, outerStrokes, interiorStrokes, planeScale, isHardBevel }) {
+    // 512 x 256 atlas: Left half [0..256] = Front (+Z with interior details),
+    // Right half [256..512] = Back (-Z & 3D limbs clean body finish)
+    const W = 512;
+    const H = 256;
+    const halfW = 256;
 
     const albedoCanvas = document.createElement('canvas');
-    albedoCanvas.width = albedoCanvas.height = size;
-    const albedoCtx = albedoCanvas.getContext('2d');
-    const albedoImg = albedoCtx.createImageData(size, size);
+    albedoCanvas.width = W;
+    albedoCanvas.height = H;
+    const aCtx = albedoCanvas.getContext('2d');
+
+    const reliefCanvas = document.createElement('canvas');
+    reliefCanvas.width = W;
+    reliefCanvas.height = H;
+    const rCtx = reliefCanvas.getContext('2d');
 
     const roughCanvas = document.createElement('canvas');
-    roughCanvas.width = roughCanvas.height = size;
-    const roughCtx = roughCanvas.getContext('2d');
-    const roughImg = roughCtx.createImageData(size, size);
+    roughCanvas.width = W;
+    roughCanvas.height = H;
+    const gCtx = roughCanvas.getContext('2d');
 
-    const metalCanvas = document.createElement('canvas');
-    metalCanvas.width = metalCanvas.height = size;
-    const metalCtx = metalCanvas.getContext('2d');
-    const metalImg = metalCtx.createImageData(size, size);
+    const baseCol = new THREE.Color(primaryColor);
+    const baseHex = `#${baseCol.getHexString()}`;
+    const slightlyDarker = baseCol.clone().multiplyScalar(0.92);
+    const backHex = `#${slightlyDarker.getHexString()}`;
 
-    const wear = spec.wearImperfections;
+    // 1. Base fills for Front & Back halves
+    const frontGrad = aCtx.createLinearGradient(0, 0, 0, H);
+    frontGrad.addColorStop(0, `#${baseCol.clone().lerp(new THREE.Color(0xffffff), 0.08).getHexString()}`);
+    frontGrad.addColorStop(1, `#${baseCol.clone().multiplyScalar(0.9).getHexString()}`);
+    aCtx.fillStyle = frontGrad;
+    aCtx.fillRect(0, 0, halfW, H);
 
-    for (let y = 0; y < size; y++) {
-      const ny = y / size;
-      for (let x = 0; x < size; x++) {
-        const nx = x / size;
-        const idx = y * size + x, p4 = idx * 4;
+    aCtx.fillStyle = backHex;
+    aCtx.fillRect(halfW, 0, halfW, H);
 
-        let h = 0.5;
-        if (spec.detailPattern === 'cellular_scales') {
-          h = 1.0 - Math.min(1, this._worley2DTileable(nx * 14, ny * 14, 14) * 1.45);
-        } else if (spec.detailPattern === 'panel_seams') {
-          const gx = Math.min((nx * 6) % 1, 1 - ((nx * 6) % 1));
-          const gy = Math.min((ny * 6) % 1, 1 - ((ny * 6) % 1));
-          h = Math.min(gx, gy) < 0.025 ? 0.15 : 0.65 + 0.15 * this._fbm2D(nx * 12, ny * 12);
-        } else if (spec.detailPattern === 'anisotropic_grain') {
-          h = 0.35 + this._fbm2D(nx * 6, ny * 42) * 0.55;
-        } else if (spec.detailPattern === 'hammered_pitting') {
-          h = 0.4 + this._worley2DTileable(nx * 16, ny * 16, 16) * 0.45 + 0.15 * this._fbm2D(nx * 20, ny * 20);
-        } else if (spec.detailPattern === 'organic_pores') {
-          h = 0.45 + Math.min(1, this._worley2DTileable(nx * 22, ny * 22, 22) * 1.3) * 0.35 + 0.2 * this._fbm2D(nx * 14, ny * 14);
-        } else {
-          h = 0.5 + 0.06 * this._fbm2D(nx * 10, ny * 10);
-        }
+    // Neutral base relief (128 = flat) and base roughness
+    rCtx.fillStyle = 'rgb(128,128,128)';
+    rCtx.fillRect(0, 0, W, H);
 
-        if (wear > 0.05) {
-          const scratch = Math.abs(Math.sin((nx * 19 + ny * 31) * 3.14159 + this._fbm2D(nx * 18, ny * 18) * 6.0));
-          if (scratch > 0.985) h -= 0.18 * wear;
-        }
+    const baseRoughByte = isHardBevel ? 150 : 195;
+    gCtx.fillStyle = `rgb(${baseRoughByte},${baseRoughByte},${baseRoughByte})`;
+    gCtx.fillRect(0, 0, W, H);
 
-        h = THREE.MathUtils.clamp(h, 0, 1);
-        heightField[idx] = h;
+    // Coordinate mapper matching reconstruction.js UV mapping:
+    // Front u_tex = 0.02 + u * 0.46, v_tex = 0.02 + v * 0.96 (with Canvas flipY = true)
+    const toFrontPx = (u, v) => ({
+      x: (0.02 + u * 0.46) * W,
+      y: (1.0 - (0.02 + v * 0.96)) * H
+    });
+    const toBackPx = (u, v) => ({
+      x: (0.52 + u * 0.46) * W,
+      y: (1.0 - (0.02 + v * 0.96)) * H
+    });
 
-        const val = Math.round(THREE.MathUtils.clamp((0.80 + h * 0.26) * 255, 0, 255));
-        albedoImg.data[p4] = albedoImg.data[p4 + 1] = albedoImg.data[p4 + 2] = val;
-        albedoImg.data[p4 + 3] = 255;
-
-        const rByte = Math.round(THREE.MathUtils.clamp(0.75 + (1 - h) * 0.45 + (wear * 0.12 * (this._fbm2D(nx * 28, ny * 28) - 0.5)), 0.2, 1.0) * 255);
-        roughImg.data[p4] = roughImg.data[p4 + 1] = roughImg.data[p4 + 2] = rByte;
-        roughImg.data[p4 + 3] = 255;
-
-        const mByte = Math.round((spec.metalnessBase > 0.1 ? THREE.MathUtils.clamp(0.85 + (1 - h) * 0.15, 0.4, 1.0) : 1.0) * 255);
-        metalImg.data[p4] = metalImg.data[p4 + 1] = metalImg.data[p4 + 2] = mByte;
-        metalImg.data[p4 + 3] = 255;
+    const drawStrokePath = (ctx, stroke, mapper, lineWidthMul = 1.0) => {
+      const uvs = stroke.uvPoints || [];
+      if (uvs.length < 2) return;
+      const lw = THREE.MathUtils.clamp((stroke.radius || 0.016) * planeScale * H * 1.15 * lineWidthMul, 3.0, 18.0);
+      ctx.lineWidth = lw;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      const p0 = mapper(uvs[0].u, uvs[0].v);
+      ctx.moveTo(p0.x, p0.y);
+      for (let i = 1; i < uvs.length; i++) {
+        const p = mapper(uvs[i].u, uvs[i].v);
+        ctx.lineTo(p.x, p.y);
       }
+      if (stroke.closedLoop) ctx.closePath();
+    };
 
-      if (y % 64 === 63) await yieldFrame();
+    // 2. Paint outer silhouette stroke colors onto Front & Back borders
+    for (const s of outerStrokes) {
+      aCtx.strokeStyle = s.color || baseHex;
+      drawStrokePath(aCtx, s, toFrontPx, 1.35);
+      aCtx.stroke();
+
+      drawStrokePath(aCtx, s, toBackPx, 1.35);
+      aCtx.stroke();
     }
 
-    albedoCtx.putImageData(albedoImg, 0, 0);
-    roughCtx.putImageData(roughImg, 0, 0);
-    metalCtx.putImageData(metalImg, 0, 0);
+    // 3. Paint Interior Detail Strokes cleanly onto Front UV half + Relief + Gloss
+    for (const s of interiorStrokes) {
+      const col = s.color || '#111827';
+      aCtx.strokeStyle = col;
+      aCtx.fillStyle = col;
+      drawStrokePath(aCtx, s, toFrontPx, 1.0);
+      if (s.closedLoop) {
+        aCtx.fill();
+      }
+      aCtx.stroke();
+
+      // Emboss/recess relief on Normal Heightmap
+      rCtx.strokeStyle = 'rgb(215,215,215)';
+      rCtx.fillStyle = 'rgb(185,185,185)';
+      drawStrokePath(rCtx, s, toFrontPx, 1.05);
+      if (s.closedLoop) {
+        // Large closed regions (screens/windows) slightly recessed; small ones (buttons/eyes) raised
+        const area = s.planeBounds?.area || 0;
+        rCtx.fillStyle = area > 0.04 ? 'rgb(96,96,96)' : 'rgb(210,210,210)';
+        rCtx.fill();
+      }
+      rCtx.stroke();
+
+      // Give interior details (screens, eyes, buttons) a crisp glossy finish
+      gCtx.strokeStyle = 'rgb(68,68,68)';
+      gCtx.fillStyle = 'rgb(52,52,52)';
+      drawStrokePath(gCtx, s, toFrontPx, 1.0);
+      if (s.closedLoop) gCtx.fill();
+      gCtx.stroke();
+    }
+
+    // 4. Derive smooth Sobel Normal Map from reliefCanvas
+    const rData = rCtx.getImageData(0, 0, W, H).data;
+    const heightField = new Float32Array(W * H);
+    for (let i = 0; i < W * H; i++) {
+      heightField[i] = rData[i * 4] / 255;
+    }
+
+    // One gentle 3x3 blur pass on heightField so normal edges slope smoothly
+    const blurred = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (x === 0 || x === W - 1 || y === 0 || y === H - 1) {
+          blurred[y * W + x] = heightField[y * W + x];
+          continue;
+        }
+        const i = y * W + x;
+        blurred[i] = (
+          heightField[i] * 4 +
+          (heightField[i - 1] + heightField[i + 1] + heightField[i - W] + heightField[i + W]) * 2 +
+          (heightField[i - W - 1] + heightField[i - W + 1] + heightField[i + W - 1] + heightField[i + W + 1])
+        ) / 16;
+      }
+    }
 
     const normalCanvas = document.createElement('canvas');
-    normalCanvas.width = normalCanvas.height = size;
-    const normalCtx = normalCanvas.getContext('2d');
-    const normalImg = normalCtx.createImageData(size, size);
-    const strength = 3.2;
+    normalCanvas.width = W;
+    normalCanvas.height = H;
+    const nCtx = normalCanvas.getContext('2d');
+    const nImg = nCtx.createImageData(W, H);
+    const strength = 3.0;
 
-    const sampleH = (x, y) => heightField[(((y % size) + size) % size) * size + (((x % size) + size) % size)];
+    const sampleH = (x, y) => {
+      const cx = Math.max(0, Math.min(W - 1, x));
+      const cy = Math.max(0, Math.min(H - 1, y));
+      return blurred[cy * W + cx];
+    };
 
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
         const tl = sampleH(x - 1, y - 1), t = sampleH(x, y - 1), tr = sampleH(x + 1, y - 1);
         const l = sampleH(x - 1, y), r = sampleH(x + 1, y);
         const bl = sampleH(x - 1, y + 1), b = sampleH(x, y + 1), br = sampleH(x + 1, y + 1);
@@ -678,18 +296,19 @@ export class RefiningEngine {
         const nx = -dX * strength, ny = -dY * strength, nz = 1.0;
         const invLen = 1 / Math.hypot(nx, ny, nz);
 
-        const p4 = (y * size + x) * 4;
-        normalImg.data[p4]     = Math.round(((nx * invLen) * 0.5 + 0.5) * 255);
-        normalImg.data[p4 + 1] = Math.round(((ny * invLen) * 0.5 + 0.5) * 255);
-        normalImg.data[p4 + 2] = Math.round(((nz * invLen) * 0.5 + 0.5) * 255);
-        normalImg.data[p4 + 3] = 255;
+        const p4 = (y * W + x) * 4;
+        nImg.data[p4]     = Math.round(((nx * invLen) * 0.5 + 0.5) * 255);
+        nImg.data[p4 + 1] = Math.round(((ny * invLen) * 0.5 + 0.5) * 255);
+        nImg.data[p4 + 2] = Math.round(((nz * invLen) * 0.5 + 0.5) * 255);
+        nImg.data[p4 + 3] = 255;
       }
     }
-    normalCtx.putImageData(normalImg, 0, 0);
+    nCtx.putImageData(nImg, 0, 0);
 
     const makeTex = (canvas, isColor = false) => {
       const tex = new THREE.CanvasTexture(canvas);
-      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
       if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
       tex.needsUpdate = true;
       return tex;
@@ -698,115 +317,42 @@ export class RefiningEngine {
     return {
       map: makeTex(albedoCanvas, true),
       normalMap: makeTex(normalCanvas, false),
-      roughnessMap: makeTex(roughCanvas, false),
-      metalnessMap: makeTex(metalCanvas, false)
+      roughnessMap: makeTex(roughCanvas, false)
     };
   }
 
-  // ---------------------------------------------------------------------------
-  // 6. Validation Gate
-  // ---------------------------------------------------------------------------
+  _sanitizeTangents(geo) {
+    const tan = geo.getAttribute('tangent');
+    if (!tan) return;
+    for (let i = 0; i < tan.count; i++) {
+      if (!Number.isFinite(tan.getX(i)) || !Number.isFinite(tan.getY(i)) || !Number.isFinite(tan.getZ(i))) {
+        tan.setXYZW(i, 1, 0, 0, 1);
+      }
+    }
+    tan.needsUpdate = true;
+  }
+
   _validateRefinedAsset(asset) {
     const errors = [], warnings = [];
     for (const part of asset.parts) {
       const geo = part.geometry, pos = geo.getAttribute('position'), norm = geo.getAttribute('normal'), uv = geo.getAttribute('uv');
-      const tangent = geo.getAttribute('tangent'), mat = part.mesh.material;
-      if (!pos || !norm || !uv) { errors.push(`Refined part "${part.name}" missing required attributes.`); continue; }
-      if (!tangent) warnings.push(`Part "${part.name}" lacks tangent attribute.`);
-
+      const mat = part.mesh.material;
+      if (!pos || !norm || !uv) {
+        errors.push(`Refined part "${part.name}" is missing position/normal/uv.`);
+        continue;
+      }
       const stride = Math.max(1, Math.floor(uv.count / 200));
       for (let i = 0; i < uv.count; i += stride) {
         const u = uv.getX(i), v = uv.getY(i);
-        if (!Number.isFinite(u) || !Number.isFinite(v) || u < -0.01 || u > 1.01 || v < -0.01 || v > 1.01) {
-          errors.push(`Part "${part.name}" has invalid UV coordinates (${u}, ${v}).`); break;
-        }
-        const nx = norm.getX(i), ny = norm.getY(i), nz = norm.getZ(i);
-        if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) {
-          errors.push(`Part "${part.name}" contains NaN normals.`); break;
+        if (!Number.isFinite(u) || !Number.isFinite(v)) {
+          errors.push(`Part "${part.name}" has NaN UVs.`);
+          break;
         }
       }
       if (!mat || !mat.map || !mat.normalMap || !mat.roughnessMap) {
-        errors.push(`Part "${part.name}" failed PBR texture generation.`);
+        errors.push(`Part "${part.name}" failed PBR map synthesis.`);
       }
     }
     return { valid: errors.length === 0, errors, warnings };
-  }
-
-  // ---------------------------------------------------------------------------
-  // Fast Bit-Mixed Integer Noise Primitives
-  // ---------------------------------------------------------------------------
-  _hash3(ix, iy, iz) {
-    let h = Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263) + Math.imul(iz | 0, 2147483647);
-    h = (h ^ (h >>> 13)) | 0;
-    h = Math.imul(h, 1274126177);
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-  }
-
-  _noise3D(x, y, z) {
-    const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
-    const fx = x - ix, fy = y - iy, fz = z - iz;
-    const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy), uz = fz * fz * (3 - 2 * fz);
-    const n000 = this._hash3(ix, iy, iz), n100 = this._hash3(ix + 1, iy, iz);
-    const n010 = this._hash3(ix, iy + 1, iz), n110 = this._hash3(ix + 1, iy + 1, iz);
-    const n001 = this._hash3(ix, iy, iz + 1), n101 = this._hash3(ix + 1, iy, iz + 1);
-    const n011 = this._hash3(ix, iy + 1, iz + 1), n111 = this._hash3(ix + 1, iy + 1, iz + 1);
-    const nx00 = n000 + (n100 - n000) * ux, nx10 = n010 + (n110 - n010) * ux;
-    const nx01 = n001 + (n101 - n001) * ux, nx11 = n011 + (n111 - n011) * ux;
-    return (nx00 + (nx10 - nx00) * uy) + ((nx01 + (nx11 - nx01) * uy) - (nx00 + (nx10 - nx00) * uy)) * uz;
-  }
-
-  _fbm3D(x, y, z) {
-    let val = 0, amp = 0.5, freq = 1;
-    for (let o = 0; o < 3; o++) { val += amp * this._noise3D(x * freq, y * freq, z * freq); freq *= 2.03; amp *= 0.5; }
-    return val;
-  }
-
-  _worley3D(x, y, z) {
-    const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
-    let minD2 = 9.0;
-    for (let dz = -1; dz <= 1; dz++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const cx = ix + dx, cy = iy + dy, cz = iz + dz;
-          const px = cx + this._hash3(cx, cy, cz), py = cy + this._hash3(cx + 17, cy + 31, cz + 7), pz = cz + this._hash3(cx + 53, cy + 11, cz + 43);
-          const d2 = (px - x) ** 2 + (py - y) ** 2 + (pz - z) ** 2;
-          if (d2 < minD2) minD2 = d2;
-        }
-      }
-    }
-    return Math.sqrt(minD2);
-  }
-
-  _hash2(ix, iy) {
-    let h = Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263);
-    h = (h ^ (h >>> 13)) | 0;
-    h = Math.imul(h, 1274126177);
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-  }
-
-  _fbm2D(x, y) {
-    let val = 0, amp = 0.5, freq = 1;
-    for (let o = 0; o < 3; o++) {
-      const sx = x * freq, sy = y * freq, ix = Math.floor(sx), iy = Math.floor(sy);
-      const fx = sx - ix, fy = sy - iy, ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
-      const a = this._hash2(ix, iy), b = this._hash2(ix + 1, iy), c = this._hash2(ix, iy + 1), d = this._hash2(ix + 1, iy + 1);
-      val += amp * (a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy);
-      freq *= 2.02; amp *= 0.5;
-    }
-    return val;
-  }
-
-  _worley2DTileable(x, y, period) {
-    const ix = Math.floor(x), iy = Math.floor(y);
-    let minD2 = 9.0;
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        const cx = ((ix + dx) % period + period) % period, cy = ((iy + dy) % period + period) % period;
-        const ox = ix + dx + this._hash2(cx, cy), oy = iy + dy + this._hash2(cx + 29, cy + 71);
-        const d2 = (ox - x) ** 2 + (oy - y) ** 2;
-        if (d2 < minD2) minD2 = d2;
-      }
-    }
-    return Math.sqrt(minD2);
   }
 }
