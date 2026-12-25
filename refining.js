@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 
+const yieldFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+
 /**
  * RefiningEngine (Stage 3 — Refinement)
  * ---------------------------------------
@@ -81,7 +83,15 @@ export class RefiningEngine {
     const onProgress = context.onProgress || (() => {});
 
     try {
-      const { asset, blueprint, strokes = [], aiClient = null, mode = 'gemini4-live' } = input || {};
+      const {
+        asset,
+        blueprint,
+        strokes = [],
+        aiClient = null,
+        mode = 'gemini4-live',
+        textureSize = 256
+      } = input || {};
+
       if (!asset || !Array.isArray(asset.parts) || asset.parts.length === 0) {
         errors.push('Invalid ReconstructedAsset supplied to RefiningEngine.');
         return this._fail(errors, warnings);
@@ -101,7 +111,6 @@ export class RefiningEngine {
         }
       }
 
-      // Flatten stroke samples for accurate color projection onto refined surface
       const strokeSamples = this._buildStrokeColorSamples(strokes);
       const textureCache = new Map();
 
@@ -116,14 +125,15 @@ export class RefiningEngine {
 
         const spec = this._resolveMaterialSpec(part, blueprint, aiMaterialMap.get(part.id));
 
-        // 1. Curved Subdivision (on shared-vertex manifold topology before UV split)
+        // 1. Curved Subdivision (keep vertex count Quest-friendly)
         let geo = part.geometry;
         const triCount = (geo.getIndex()?.count || 0) / 3;
-        if (spec.subdivide && triCount > 0 && triCount < 5500) {
+        if (spec.subdivide && triCount > 0 && triCount < 4200) {
           geo = this._curvedMidpointSubdivide(geo);
+          await yieldFrame();
         }
 
-        // 2. Procedural 3D Micro-Displacement (structural/anatomical fine relief)
+        // 2. Procedural 3D Micro-Displacement
         if (spec.displacementScale > 0.0001) {
           this._applyProceduralDisplacement(geo, spec);
         }
@@ -134,21 +144,22 @@ export class RefiningEngine {
         // 4. Compute local curvature AO + project drawn stroke colors onto vertices
         const vertexColorData = this._computeCurvatureAndStrokeColors(geo, spec, strokeSamples);
 
-        // 5. Unwrap padded 6-chart Triplanar UV Atlas (splits UV seams cleanly)
+        // 5. Unwrap padded 6-chart Triplanar UV Atlas
         const unwrappedGeo = this._unwrapTriplanarAtlasUVs(geo, vertexColorData);
         geo.dispose();
+        await yieldFrame();
 
-        // 6. Synthesize procedural 512x512 PBR Texture Set (cached by material signature)
-        const cacheKey = `${spec.materialType}_${spec.detailPattern}_${spec.primaryHex}_${spec.secondaryHex}_${Math.round(spec.wearImperfections * 10)}`;
+        // 6. Synthesize procedural PBR Texture Set (cached by material signature)
+        const cacheKey = `${spec.materialType}_${spec.detailPattern}_${spec.primaryHex}_${spec.secondaryHex}_${Math.round(spec.wearImperfections * 10)}_${textureSize}`;
         let maps = textureCache.get(cacheKey);
         if (!maps) {
-          maps = this._generatePBRTextureSet(spec);
+          maps = await this._generatePBRTextureSet(spec, textureSize);
           textureCache.set(cacheKey, maps);
         }
 
         // 7. Build standard GLB-compatible MeshPhysicalMaterial
         const pbrMat = new THREE.MeshPhysicalMaterial({
-          color: new THREE.Color(0xffffff), // Modulated cleanly by vertexColors (stroke + AO) & map
+          color: new THREE.Color(0xffffff),
           vertexColors: true,
           map: maps.map,
           normalMap: maps.normalMap,
@@ -164,7 +175,6 @@ export class RefiningEngine {
           sheenColor: new THREE.Color(spec.secondaryHex)
         });
 
-        // Swap cleanly on the mesh
         if (part.mesh.material) part.mesh.material.dispose();
         part.mesh.material = pbrMat;
         part.mesh.geometry = unwrappedGeo;
@@ -177,6 +187,7 @@ export class RefiningEngine {
         totalVertices += part.vertexCount;
         totalTriangles += part.triangleCount;
         materialsBuilt++;
+        await yieldFrame();
       }
 
       asset.totalVertices = totalVertices;
@@ -239,7 +250,7 @@ export class RefiningEngine {
       `Reconstructed Parts: ${JSON.stringify(partSummaries)}`,
       '',
       'Provide realistic PBR material recipes, anatomical/structural detail patterns, surface imperfections, and displacement scales per partId.',
-      'Call submit_refinement_plan now.'
+      'You MUST invoke the function tool submit_refinement_plan with valid JSON arguments now.'
     ].join('\n');
 
     return aiClient.invokeStageTool('submit_refinement_plan', prompt, [], 35000);
@@ -299,7 +310,7 @@ export class RefiningEngine {
       sheen: THREE.MathUtils.clamp(Number(aiMat?.sheen ?? defaults.sheen), 0.0, 1.0),
       wearImperfections: THREE.MathUtils.clamp(Number(aiMat?.wearImperfections ?? 0.45), 0.0, 1.0),
       normalStrength: defaults.norm,
-      subdivide: aiMat?.subdivide ?? (part.triangleCount < 4200)
+      subdivide: aiMat?.subdivide ?? (part.triangleCount < 3500)
     };
   }
 
@@ -332,7 +343,6 @@ export class RefiningEngine {
       nA.fromBufferAttribute(norm, iA).normalize();
       nB.fromBufferAttribute(norm, iB).normalize();
 
-      // Phong tessellation tangent-plane projection (smoothly curves silhouettes)
       edge.subVectors(pB, pA);
       const projA = pA.clone().add(edge.clone().multiplyScalar(0.5)).addScaledVector(nA, -0.5 * edge.dot(nA));
       const projB = pB.clone().add(edge.clone().multiplyScalar(-0.5)).addScaledVector(nB, 0.5 * edge.dot(nB));
@@ -349,9 +359,7 @@ export class RefiningEngine {
     const newIndices = [];
     const arr = idx.array;
     for (let t = 0; t + 2 < arr.length; t += 3) {
-      const a = arr[t];
-      const b = arr[t + 1];
-      const c = arr[t + 2];
+      const a = arr[t], b = arr[t + 1], c = arr[t + 2];
       const mab = getMidpoint(a, b);
       const mbc = getMidpoint(b, c);
       const mca = getMidpoint(c, a);
@@ -372,7 +380,7 @@ export class RefiningEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. 3D Procedural Micro-Displacement (FBM, Worley, Panel Grooves)
+  // 2. 3D Procedural Micro-Displacement
   // ---------------------------------------------------------------------------
   _applyProceduralDisplacement(geometry, spec) {
     const pos = geometry.getAttribute('position');
@@ -383,12 +391,8 @@ export class RefiningEngine {
     const freq = spec.detailPattern === 'cellular_scales' ? 28.0 : spec.detailPattern === 'panel_seams' ? 12.0 : 22.0;
 
     for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i);
-      const y = pos.getY(i);
-      const z = pos.getZ(i);
-      const nx = norm.getX(i);
-      const ny = norm.getY(i);
-      const nz = norm.getZ(i);
+      const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+      const nx = norm.getX(i), ny = norm.getY(i), nz = norm.getZ(i);
 
       let disp = 0;
       if (spec.detailPattern === 'cellular_scales') {
@@ -423,10 +427,10 @@ export class RefiningEngine {
     for (const s of strokes) {
       if (!s.points?.length) continue;
       const col = new THREE.Color(s.color || '#ffffff');
-      const stride = Math.max(1, Math.floor(s.points.length / 24));
+      const stride = Math.max(1, Math.floor(s.points.length / 18));
       for (let i = 0; i < s.points.length; i += stride) {
         const p = s.points[i];
-        samples.push({ x: p.x, y: p.y, z: p.z, r: col.r, g: col.g, b: col.b, radius: s.radius || 0.025 });
+        samples.push({ x: p.x, y: p.y, z: p.z, r: col.r, g: col.g, b: col.b });
       }
     }
     return samples;
@@ -438,7 +442,6 @@ export class RefiningEngine {
     const idx = geometry.getIndex();
     const count = pos.count;
 
-    // Build 1-ring adjacency for concavity/AO estimation
     const neighbors = Array.from({ length: count }, () => []);
     if (idx) {
       const arr = idx.array;
@@ -459,7 +462,6 @@ export class RefiningEngine {
       const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
       const nx = norm.getX(i), ny = norm.getY(i), nz = norm.getZ(i);
 
-      // Curvature approximation: average signed projection of neighbor offsets onto normal
       let curvature = 0;
       const nbrs = neighbors[i];
       if (nbrs.length > 0) {
@@ -476,13 +478,12 @@ export class RefiningEngine {
             sumLen++;
           }
         }
-        if (sumLen > 0) curvature = sumProj / sumLen; // >0 concave cavity, <0 convex ridge
+        if (sumLen > 0) curvature = sumProj / sumLen;
       }
 
       const ao = THREE.MathUtils.clamp(1.0 - Math.max(0, curvature) * (1.2 + wear * 1.1), 0.42, 1.0);
       const edgeHighlight = THREE.MathUtils.clamp(Math.max(0, -curvature) * wear * 0.45, 0, 0.28);
 
-      // Project nearest user stroke colors cleanly onto vertex
       let r = THREE.MathUtils.lerp(baseCol.r, secCol.r, Math.max(0, curvature) * 0.6);
       let g = THREE.MathUtils.lerp(baseCol.g, secCol.g, Math.max(0, curvature) * 0.6);
       let b = THREE.MathUtils.lerp(baseCol.b, secCol.b, Math.max(0, curvature) * 0.6);
@@ -519,7 +520,7 @@ export class RefiningEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Padded 6-Chart Triplanar UV Atlas Unwrapping + Tangents
+  // 4. Padded 6-Chart Triplanar UV Atlas Unwrapping + Safe Tangents
   // ---------------------------------------------------------------------------
   _unwrapTriplanarAtlasUVs(geometry, vertexColors) {
     const pos = geometry.getAttribute('position');
@@ -533,7 +534,6 @@ export class RefiningEngine {
     const invY = 1 / Math.max(0.02, size.y);
     const invZ = 1 / Math.max(0.02, size.z);
 
-    // 3x2 Atlas tiles (6 face directions: +X, -X, +Y, -Y, +Z, -Z) with margin padding
     const tileW = 1 / 3;
     const tileH = 1 / 2;
     const pad = 0.015;
@@ -596,7 +596,6 @@ export class RefiningEngine {
 
     for (let t = 0; t + 2 < arr.length; t += 3) {
       const ia = arr[t], ib = arr[t + 1], ic = arr[t + 2];
-      // Dominant face normal chooses consistent chart for all 3 vertices of triangle
       const fnx = norm.getX(ia) + norm.getX(ib) + norm.getX(ic);
       const fny = norm.getY(ia) + norm.getY(ib) + norm.getY(ic);
       const fnz = norm.getZ(ia) + norm.getZ(ib) + norm.getZ(ic);
@@ -616,16 +615,26 @@ export class RefiningEngine {
     outGeo.setAttribute('color', new THREE.Float32BufferAttribute(outCol, 3));
     outGeo.setIndex(outIndices);
     outGeo.computeTangents();
+
+    const tan = outGeo.getAttribute('tangent');
+    if (tan) {
+      for (let i = 0; i < tan.count; i++) {
+        if (!Number.isFinite(tan.getX(i)) || !Number.isFinite(tan.getY(i)) || !Number.isFinite(tan.getZ(i))) {
+          tan.setXYZW(i, 1, 0, 0, 1);
+        }
+      }
+      tan.needsUpdate = true;
+    }
+
     outGeo.computeBoundingBox();
     outGeo.computeBoundingSphere();
     return outGeo;
   }
 
   // ---------------------------------------------------------------------------
-  // 5. Procedural 512x512 PBR Texture Synthesis (Albedo, Normal, Roughness, Metalness)
+  // 5. Async Chunked Procedural PBR Texture Synthesis (Fast Integer Hash)
   // ---------------------------------------------------------------------------
-  _generatePBRTextureSet(spec) {
-    const size = 512;
+  async _generatePBRTextureSet(spec, size = 256) {
     const heightField = new Float32Array(size * size);
 
     const albedoCanvas = document.createElement('canvas');
@@ -652,7 +661,6 @@ export class RefiningEngine {
         const idx = y * size + x;
         const p4 = idx * 4;
 
-        // Multi-scale pattern height
         let h = 0.5;
         if (spec.detailPattern === 'cellular_scales') {
           const w = this._worley2DTileable(nx * 14, ny * 14, 14);
@@ -663,8 +671,7 @@ export class RefiningEngine {
           const seam = Math.min(gx, gy);
           h = seam < 0.025 ? 0.15 : 0.65 + 0.15 * this._fbm2D(nx * 12, ny * 12);
         } else if (spec.detailPattern === 'anisotropic_grain') {
-          const streak = this._fbm2D(nx * 6, ny * 42);
-          h = 0.35 + streak * 0.55;
+          h = 0.35 + this._fbm2D(nx * 6, ny * 42) * 0.55;
         } else if (spec.detailPattern === 'hammered_pitting') {
           const pits = this._worley2DTileable(nx * 16, ny * 16, 16);
           h = 0.4 + pits * 0.45 + 0.15 * this._fbm2D(nx * 20, ny * 20);
@@ -675,18 +682,14 @@ export class RefiningEngine {
           h = 0.5 + 0.06 * this._fbm2D(nx * 10, ny * 10);
         }
 
-        // Add subtle micro-scratch imperfections
         if (wear > 0.05) {
           const scratch = Math.abs(Math.sin((nx * 19 + ny * 31) * 3.14159 + this._fbm2D(nx * 18, ny * 18) * 6.0));
-          if (scratch > 0.985) {
-            h -= 0.18 * wear;
-          }
+          if (scratch > 0.985) h -= 0.18 * wear;
         }
 
         h = THREE.MathUtils.clamp(h, 0, 1);
         heightField[idx] = h;
 
-        // Neutral micro-albedo multiplier centered near 0.92 so vertexColors shine faithfully
         const microShade = 0.80 + h * 0.26;
         const val = Math.round(THREE.MathUtils.clamp(microShade * 255, 0, 255));
         albedoImg.data[p4] = val;
@@ -694,7 +697,6 @@ export class RefiningEngine {
         albedoImg.data[p4 + 2] = val;
         albedoImg.data[p4 + 3] = 255;
 
-        // Roughness map: crevices rougher, raised ridges smoother
         const roughMod = THREE.MathUtils.clamp(0.75 + (1 - h) * 0.45 + (wear * 0.12 * (this._fbm2D(nx * 28, ny * 28) - 0.5)), 0.2, 1.0);
         const rByte = Math.round(roughMod * 255);
         roughImg.data[p4] = rByte;
@@ -702,7 +704,6 @@ export class RefiningEngine {
         roughImg.data[p4 + 2] = rByte;
         roughImg.data[p4 + 3] = 255;
 
-        // Metalness map: scratches expose slightly brighter metal on painted metal
         const mMod = spec.metalnessBase > 0.1
           ? THREE.MathUtils.clamp(0.85 + (1 - h) * 0.15, 0.4, 1.0)
           : 1.0;
@@ -712,13 +713,14 @@ export class RefiningEngine {
         metalImg.data[p4 + 2] = mByte;
         metalImg.data[p4 + 3] = 255;
       }
+
+      if (y % 64 === 63) await yieldFrame();
     }
 
     albedoCtx.putImageData(albedoImg, 0, 0);
     roughCtx.putImageData(roughImg, 0, 0);
     metalCtx.putImageData(metalImg, 0, 0);
 
-    // Derive Tangent-Space Normal Map via 3x3 Sobel Filter on heightField
     const normalCanvas = document.createElement('canvas');
     normalCanvas.width = normalCanvas.height = size;
     const normalCtx = normalCanvas.getContext('2d');
@@ -798,7 +800,6 @@ export class RefiningEngine {
         warnings.push(`Part "${part.name}" lacks tangent attribute.`);
       }
 
-      // Sample-check UV bounds & NaNs
       const stride = Math.max(1, Math.floor(uv.count / 200));
       for (let i = 0; i < uv.count; i += stride) {
         const u = uv.getX(i), v = uv.getY(i);
@@ -822,11 +823,13 @@ export class RefiningEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Deterministic 2D/3D Noise Primitives (No External Libs)
+  // Fast Bit-Mixed Integer Noise Primitives (~10x faster than Math.sin hashes)
   // ---------------------------------------------------------------------------
   _hash3(ix, iy, iz) {
-    let n = Math.sin(ix * 127.1 + iy * 311.7 + iz * 74.7) * 43758.5453123;
-    return n - Math.floor(n);
+    let h = Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263) + Math.imul(iz | 0, 2147483647);
+    h = (h ^ (h >>> 13)) | 0;
+    h = Math.imul(h, 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
   }
 
   _noise3D(x, y, z) {
@@ -856,7 +859,7 @@ export class RefiningEngine {
 
   _fbm3D(x, y, z) {
     let val = 0, amp = 0.5, freq = 1;
-    for (let o = 0; o < 4; o++) {
+    for (let o = 0; o < 3; o++) {
       val += amp * this._noise3D(x * freq, y * freq, z * freq);
       freq *= 2.03;
       amp *= 0.5;
@@ -883,13 +886,15 @@ export class RefiningEngine {
   }
 
   _hash2(ix, iy) {
-    const n = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
-    return n - Math.floor(n);
+    let h = Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263);
+    h = (h ^ (h >>> 13)) | 0;
+    h = Math.imul(h, 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
   }
 
   _fbm2D(x, y) {
     let val = 0, amp = 0.5, freq = 1;
-    for (let o = 0; o < 4; o++) {
+    for (let o = 0; o < 3; o++) {
       const sx = x * freq, sy = y * freq;
       const ix = Math.floor(sx), iy = Math.floor(sy);
       const fx = sx - ix, fy = sy - iy;
