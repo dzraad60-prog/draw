@@ -384,7 +384,6 @@ export class RecognitionEngine {
     mean.y /= n;
     mean.z /= n;
 
-    // 3x3 Covariance Matrix
     let cxx = 0, cxy = 0, cxz = 0, cyy = 0, cyz = 0, czz = 0;
     for (const p of points) {
       const dx = p.x - mean.x;
@@ -409,7 +408,6 @@ export class RecognitionEngine {
       [0, 0, 1]
     ];
 
-    // Jacobi rotations for 3x3 symmetric matrix
     for (let iter = 0; iter < 24; iter++) {
       let p = 0, q = 1, maxOff = Math.abs(A[0][1]);
       if (Math.abs(A[0][2]) > maxOff) { p = 0; q = 2; maxOff = Math.abs(A[0][2]); }
@@ -458,7 +456,6 @@ export class RecognitionEngine {
     const extY = Math.max(0.03, maxY - minY);
     const extZ = Math.max(0.03, maxZ - minZ);
 
-    // Orient right/up/forward meaningfully with world Y preference
     const up = new THREE.Vector3(0, 1, 0);
     const right = pairs[0].vec.clone();
     if (Math.abs(right.dot(up)) > 0.85) {
@@ -570,7 +567,6 @@ export class RecognitionEngine {
             distance: res.distance,
             anchor: res.midpoint
           });
-          // Merge strokes that strongly interweave or share similar spatial scale
           const sameScale =
             Math.max(strokes[i].length, strokes[j].length) /
               Math.max(0.02, Math.min(strokes[i].length, strokes[j].length)) < 2.2;
@@ -707,7 +703,7 @@ export class RecognitionEngine {
       '2. Decompose it into coherent 3D structural components in the EXACT world coordinate frame above.',
       '3. If the drawing is flat (planarity > 0.75) or missing back/depth/symmetric limbs, complete the missing 3D volume, depth thickness, and mirror parts.',
       '4. Assign matchedStrokeIndices accurately, provide spinePoints and profileRadii for swept/organic parts, and specify blendGroup for organic parts that should fuse smoothly.',
-      '5. Call submit_recognition_blueprint now.'
+      '5. You MUST invoke the function tool submit_recognition_blueprint now.'
     ].join('\n');
 
     return aiClient.invokeStageTool('submit_recognition_blueprint', prompt, imageParts, 45000);
@@ -734,7 +730,6 @@ export class RecognitionEngine {
       const matchedStrokes = matchedIndices.map(i => strokes[i]);
       const matchedPts = matchedStrokes.flatMap(s => s.resampled);
 
-      // Anchor center & size using real matched strokes when present, or AI coordinates when inferred
       let center = this._vecFromArr(rc.centerWorld, pca.origin);
       let size = this._sizeFromArr(rc.sizeWorld, { x: 0.12, y: 0.12, z: 0.12 });
       let color = '#cbd5e1';
@@ -744,7 +739,6 @@ export class RecognitionEngine {
         const mpca = this._computePCAAndBounds(matchedPts);
         color = matchedStrokes[0].color;
         avgRadius = matchedStrokes.reduce((a, s) => a + s.radius, 0) / matchedStrokes.length;
-        // Blend AI semantic bounds with real drawn stroke bounds so proportions stay faithful
         center = {
           x: THREE.MathUtils.lerp(mpca.origin.x, center.x, 0.25),
           y: THREE.MathUtils.lerp(mpca.origin.y, center.y, 0.25),
@@ -757,7 +751,6 @@ export class RecognitionEngine {
         };
       }
 
-      // Build or validate spinePoints
       let spinePoints = [];
       if (Array.isArray(rc.spinePoints) && rc.spinePoints.length >= 2) {
         spinePoints = rc.spinePoints
@@ -770,29 +763,31 @@ export class RecognitionEngine {
           : this._defaultSpineForBounds(center, size);
       }
 
-      // Build profileRadii aligned with spinePoints
       let profileRadii = [];
       if (Array.isArray(rc.profileRadii) && rc.profileRadii.length > 0) {
         profileRadii = spinePoints.map((_, k) => {
           const srcIdx = Math.min(rc.profileRadii.length - 1, Math.floor((k / Math.max(1, spinePoints.length - 1)) * rc.profileRadii.length));
           const val = Number(rc.profileRadii[srcIdx]);
-          return Number.isFinite(val) && val > 0.004 ? val : Math.max(0.015, Math.min(size.x, size.z) * 0.35);
+          return Number.isFinite(val) && val > 0.006 ? val : Math.max(0.018, Math.min(size.x, size.z) * 0.35);
         });
       } else {
-        const baseR = Math.max(avgRadius * 1.35, Math.min(size.x, size.y, size.z) * 0.35);
+        const baseR = Math.max(avgRadius * 1.45, Math.min(size.x, size.y, size.z) * 0.35);
         profileRadii = spinePoints.map((_, k) => {
           const t = spinePoints.length > 1 ? k / (spinePoints.length - 1) : 0.5;
           const taper = rc.role === 'limb' || rc.role === 'tail' ? (1.0 - 0.4 * t) : (0.85 + 0.25 * Math.sin(t * Math.PI));
-          return Math.max(0.008, baseR * taper);
+          return Math.max(0.01, baseR * taper);
         });
       }
 
       const validGen = ['sdf_marching_cubes', 'rmf_loft', 'lathe_revolve', 'bevel_extrude'];
       const generatorHint = validGen.includes(rc.generatorHint) ? rc.generatorHint : 'sdf_marching_cubes';
 
+      const cleanId = this._sanitizeId(rc.id || `comp_${idx}`);
+      const cleanName = this._sanitizeId(rc.name || `part_${idx}`);
+
       return {
-        id: rc.id || `comp_${idx}`,
-        name: rc.name || `part_${idx}`,
+        id: cleanId,
+        name: cleanName,
         role: rc.role || 'core',
         generatorHint,
         blendGroup: rc.blendGroup || (category === 'animal' || category === 'character' ? 'organic_body' : ''),
@@ -815,8 +810,8 @@ export class RecognitionEngine {
       ? aiArgs.connections
           .filter(c => c.parentId && c.childId)
           .map(c => ({
-            parentId: c.parentId,
-            childId: c.childId,
+            parentId: this._sanitizeId(c.parentId),
+            childId: this._sanitizeId(c.childId),
             jointType: c.jointType || 'fused',
             anchorWorld: this._vecFromArr(c.anchorWorld, pca.origin)
           }))
@@ -839,7 +834,6 @@ export class RecognitionEngine {
   // 6. Local Geometric Reconstruction Mode (Offline / Non-AI Fallback)
   // ---------------------------------------------------------------------------
   _buildLocalGeometricBlueprint(strokes, clusters, pca, warnings, partialAi = null) {
-    // Classify purely from geometry heuristics without faking semantic AI
     const aspectY = pca.extents.y / Math.max(0.05, pca.extents.x);
     const hasClosedLoops = clusters.some(c => c.closedLoop);
 
@@ -859,7 +853,7 @@ export class RecognitionEngine {
       const baseR = Math.max(c.avgRadius * 1.6, Math.min(c.bounds.size.x, c.bounds.size.y, c.bounds.size.z) * 0.34);
       const profileRadii = spine.map((_, k) => {
         const t = spine.length > 1 ? k / (spine.length - 1) : 0.5;
-        return Math.max(0.008, baseR * (0.82 + 0.28 * Math.sin(t * Math.PI)));
+        return Math.max(0.01, baseR * (0.82 + 0.28 * Math.sin(t * Math.PI)));
       });
 
       return {
@@ -934,7 +928,8 @@ export class RecognitionEngine {
         if (Math.abs(signed) < Math.max(comp.bounds.size.x, 0.04) * 0.65) continue;
 
         const mirrorCenter = cPos.clone().addScaledVector(planeNormal, -2 * signed);
-        // Avoid duplicating if a drawn component already occupies the mirrored space
+        const compSizeDiag = Math.hypot(comp.bounds.size.x, comp.bounds.size.y, comp.bounds.size.z);
+
         const alreadyExists = blueprint.components.some(other => {
           if (other.id === comp.id) return false;
           const d = Math.hypot(
@@ -942,7 +937,7 @@ export class RecognitionEngine {
             other.bounds.center.y - mirrorCenter.y,
             other.bounds.center.z - mirrorCenter.z
           );
-          return d < Math.max(0.08, comp.bounds.size.length() * 0.55);
+          return d < Math.max(0.08, compSizeDiag * 0.55);
         });
         if (alreadyExists) continue;
 
@@ -988,14 +983,12 @@ export class RecognitionEngine {
       }
     }
 
-    // Recompute connections after mirroring
     if (!blueprint.connections || blueprint.connections.length === 0) {
       blueprint.connections = this._inferConnections(blueprint.components);
     }
   }
 
   _extractClusterSpine(strokes, center, size) {
-    // Prefer the longest continuous stroke resampled to 7 control points
     const longest = strokes.slice().sort((a, b) => b.length - a.length)[0];
     if (longest && longest.resampled.length >= 2) {
       const vecs = longest.resampled.map(p => new THREE.Vector3(p.x, p.y, p.z));
@@ -1006,7 +999,6 @@ export class RecognitionEngine {
   }
 
   _defaultSpineForBounds(center, size) {
-    // Align spine along dominant axis of component bounds
     const halfX = size.x * 0.42;
     const halfY = size.y * 0.42;
     const halfZ = size.z * 0.42;
@@ -1037,7 +1029,6 @@ export class RecognitionEngine {
     const connections = [];
     for (const c of components) {
       if (c.id === core.id) continue;
-      // Anchor at midpoint between component and core
       const anchor = {
         x: (core.bounds.center.x + c.bounds.center.x) * 0.5,
         y: (core.bounds.center.y + c.bounds.center.y) * 0.5,
@@ -1109,6 +1100,11 @@ export class RecognitionEngine {
   // ---------------------------------------------------------------------------
   // Utility Helpers
   // ---------------------------------------------------------------------------
+  _sanitizeId(str) {
+    const clean = String(str || 'part').trim().replace(/[^a-zA-Z0-9_-]+/g, '_');
+    return clean || 'part';
+  }
+
   _isFiniteVec(v) {
     return v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
   }

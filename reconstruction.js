@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 
+const yieldFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+
 /**
  * ReconstructionEngine (Stage 2 — Reconstruction)
  * -----------------------------------------------
@@ -78,7 +80,7 @@ export class ReconstructionEngine {
     const onProgress = context.onProgress || (() => {});
 
     try {
-      const { blueprint, strokes = [], aiClient = null, mode = 'gemini4-live' } = input || {};
+      const { blueprint, aiClient = null, mode = 'gemini4-live' } = input || {};
       if (!blueprint || !Array.isArray(blueprint.components) || blueprint.components.length === 0) {
         errors.push('Invalid or empty RecognitionBlueprint supplied to ReconstructionEngine.');
         return this._fail(errors, warnings);
@@ -105,7 +107,6 @@ export class ReconstructionEngine {
       rootGroup.name = blueprint.label || 'ReconstructedObject';
 
       const parts = [];
-      // Group components by blendGroup for fused SDF Marching Tetrahedra reconstruction
       const sdfGroups = new Map();
       const individualComps = [];
 
@@ -132,10 +133,10 @@ export class ReconstructionEngine {
           `Stage 2/5 — Extracting fused SDF manifold "${groupName}"...`
         );
 
-        let geo = this._reconstructSDFGroup(groupComps, warnings);
+        let geo = await this._reconstructSDFGroup(groupComps, warnings);
         const smoothPasses = Math.max(
           2,
-          Math.min(8, Math.round(groupComps[0]._plan.smoothingPasses ?? 4))
+          Math.min(6, Math.round(groupComps[0]._plan.smoothingPasses ?? 3))
         );
         geo = this._cleanAndRepairGeometry(geo, { smoothPasses, forceOutward: true });
 
@@ -156,9 +157,10 @@ export class ReconstructionEngine {
           rootGroup.add(part.mesh);
         }
         completedJobs++;
+        await yieldFrame();
       }
 
-      // 2. Individual Structural Components (RMF Loft, Lathe, Bevel Extrude, or Standalone SDF)
+      // 2. Individual Structural Components
       for (const comp of individualComps) {
         const gen = comp._plan.generator;
         onProgress(
@@ -179,11 +181,11 @@ export class ReconstructionEngine {
           geo = this._reconstructBevelExtrude(comp, comp._plan, warnings);
           defaultSmooth = 0;
         } else {
-          geo = this._reconstructSDFGroup([comp], warnings);
+          geo = await this._reconstructSDFGroup([comp], warnings);
           defaultSmooth = 3;
         }
 
-        const passes = Math.max(0, Math.min(8, Math.round(comp._plan.smoothingPasses ?? defaultSmooth)));
+        const passes = Math.max(0, Math.min(6, Math.round(comp._plan.smoothingPasses ?? defaultSmooth)));
         geo = this._cleanAndRepairGeometry(geo, { smoothPasses: passes, forceOutward: true });
 
         const part = this._packageMeshPart({
@@ -202,6 +204,7 @@ export class ReconstructionEngine {
           rootGroup.add(part.mesh);
         }
         completedJobs++;
+        await yieldFrame();
       }
 
       if (parts.length === 0) {
@@ -280,10 +283,10 @@ export class ReconstructionEngine {
       '',
       'Choose the optimal surface reconstruction generator and parameters per component:',
       '- sdf_marching_cubes: continuous organic bodies, overlapping fused volumes.',
-      '- rmf_loft: limbs, tails, horns, necks, pipes, curved arms/tentacles.',
+      '- rmf_loft: limbs, tails, horns, necks, pipes, curved arms/tentacles, bananas/tubes.',
       '- lathe_revolve: radially symmetric parts (vessels, wheels, lamps, cups, domes).',
       '- bevel_extrude: planar mechanical plates, wings, blades, furniture panels.',
-      'Call submit_reconstruction_plan now.'
+      'You MUST invoke the function tool submit_reconstruction_plan with valid JSON arguments now.'
     ].join('\n');
 
     return aiClient.invokeStageTool('submit_reconstruction_plan', prompt, [], 35000);
@@ -307,7 +310,6 @@ export class ReconstructionEngine {
         child.spinePoints[child.spinePoints.length - 1].z
       );
 
-      // Pull the closer endpoint gently toward parent center/anchor if detached
       const distFirst = first.distanceTo(anchor);
       const distLast = last.distanceTo(anchor);
       const minD = Math.min(distFirst, distLast);
@@ -323,15 +325,12 @@ export class ReconstructionEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // GENERATOR 1: Implicit SDF + Marching Tetrahedra (Guaranteed Watertight)
+  // GENERATOR 1: Implicit SDF + Marching Tetrahedra (Async Chunked + Voxel-Safe)
   // ---------------------------------------------------------------------------
-  _reconstructSDFGroup(components, warnings) {
-    // Build list of implicit primitives from component spines + ellipsoid cores
+  async _reconstructSDFGroup(components, warnings) {
     const primitives = [];
     const min = new THREE.Vector3(Infinity, Infinity, Infinity);
     const max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
-
-    let maxR = 0.02;
 
     for (const comp of components) {
       const smoothK = THREE.MathUtils.clamp(Number(comp._plan?.blendSmoothness) || 0.035, 0.008, 0.11);
@@ -339,13 +338,11 @@ export class ReconstructionEngine {
       const radii = comp.profileRadii || [];
       const aspect = THREE.MathUtils.clamp(Number(comp._plan?.crossSectionAspect) || 1.0, 0.45, 2.2);
 
-      // Add capsule segments along spine
       for (let i = 0; i < spine.length - 1; i++) {
         const a = new THREE.Vector3(spine[i].x, spine[i].y, spine[i].z);
         const b = new THREE.Vector3(spine[i + 1].x, spine[i + 1].y, spine[i + 1].z);
-        const rA = Math.max(0.01, radii[i] || 0.03);
-        const rB = Math.max(0.01, radii[i + 1] || rA);
-        maxR = Math.max(maxR, rA, rB);
+        const rA = Math.max(0.014, radii[i] || 0.03);
+        const rB = Math.max(0.014, radii[i + 1] || rA);
 
         const pad = Math.max(rA, rB) + smoothK * 2.0 + 0.03;
         min.x = Math.min(min.x, a.x - pad, b.x - pad);
@@ -365,13 +362,12 @@ export class ReconstructionEngine {
         });
       }
 
-      // Add core/head ellipsoid mass so bulky bodies fill out naturally
       if (comp.role === 'core' || comp.role === 'head' || comp.role === 'shell') {
         const c = comp.bounds.center;
         const s = comp.bounds.size;
-        const rx = Math.max(0.02, s.x * 0.44);
-        const ry = Math.max(0.02, s.y * 0.44);
-        const rz = Math.max(0.02, s.z * 0.44);
+        const rx = Math.max(0.025, s.x * 0.42);
+        const ry = Math.max(0.025, s.y * 0.42);
+        const rz = Math.max(0.025, s.z * 0.42);
         const pad = Math.max(rx, ry, rz) + smoothK * 2.0 + 0.03;
 
         min.x = Math.min(min.x, c.x - pad);
@@ -397,15 +393,27 @@ export class ReconstructionEngine {
 
     const size = new THREE.Vector3().subVectors(max, min);
     const maxDim = Math.max(0.1, size.x, size.y, size.z);
-    // Adaptive grid resolution balanced for Quest performance + smooth silhouettes
-    const baseRes = 34;
-    const nx = Math.max(14, Math.min(44, Math.ceil((size.x / maxDim) * baseRes)));
-    const ny = Math.max(14, Math.min(44, Math.ceil((size.y / maxDim) * baseRes)));
-    const nz = Math.max(14, Math.min(44, Math.ceil((size.z / maxDim) * baseRes)));
+    // Balanced 28..34 resolution (~2.2x faster than 44^3 while remaining smooth)
+    const baseRes = 28;
+    const nx = Math.max(12, Math.min(34, Math.ceil((size.x / maxDim) * baseRes)));
+    const ny = Math.max(12, Math.min(34, Math.ceil((size.y / maxDim) * baseRes)));
+    const nz = Math.max(12, Math.min(34, Math.ceil((size.z / maxDim) * baseRes)));
 
     const dx = size.x / nx;
     const dy = size.y / ny;
     const dz = size.z / nz;
+    // Guarantee thin primitives never slip between voxel lattice points
+    const minVoxelSafeR = Math.max(dx, dy, dz) * 0.72;
+    for (const pr of primitives) {
+      if (pr.type === 'tapered_capsule') {
+        pr.rA = Math.max(pr.rA, minVoxelSafeR);
+        pr.rB = Math.max(pr.rB, minVoxelSafeR);
+      } else {
+        pr.rx = Math.max(pr.rx, minVoxelSafeR);
+        pr.ry = Math.max(pr.ry, minVoxelSafeR);
+        pr.rz = Math.max(pr.rz, minVoxelSafeR);
+      }
+    }
 
     const evalSDF = (px, py, pz) => {
       let d = Infinity;
@@ -425,8 +433,8 @@ export class ReconstructionEngine {
             : 0;
           const qx = apx - abx * h;
           const qy = apy - aby * h;
-          const qz = apz - abz * h;
-          const dist = Math.sqrt(qx * qx + qy * qy + (qz / pr.aspect) * (qz / pr.aspect));
+          const qz = (apz - abz * h) / pr.aspect;
+          const dist = Math.sqrt(qx * qx + qy * qy + qz * qz);
           dp = dist - (pr.rA + (pr.rB - pr.rA) * h);
         } else {
           const qx = (px - pr.cx) / pr.rx;
@@ -447,7 +455,6 @@ export class ReconstructionEngine {
         if (d === Infinity) {
           d = dp;
         } else {
-          // Polynomial smooth-min (smin) for organic fusion
           const k = pr.smoothK;
           const h = Math.max(k - Math.abs(d - dp), 0.0) / k;
           d = Math.min(d, dp) - h * h * k * 0.25;
@@ -456,7 +463,6 @@ export class ReconstructionEngine {
       return d;
     };
 
-    // Sample scalar SDF on 3D lattice
     const sx = nx + 1;
     const sy = ny + 1;
     const sz = nz + 1;
@@ -472,9 +478,9 @@ export class ReconstructionEngine {
           field[idx3(i, j, k)] = evalSDF(px, py, pz);
         }
       }
+      if (k % 8 === 7) await yieldFrame();
     }
 
-    // Marching Tetrahedra: split each cube into 6 tetrahedra (guaranteed watertight!)
     const tetraIndices = [
       [0, 5, 1, 6],
       [0, 1, 2, 6],
@@ -510,8 +516,8 @@ export class ReconstructionEngine {
       return vIdx;
     };
 
+    const eps = Math.min(dx, dy, dz) * 0.35;
     const emitTri = (a, b, c) => {
-      // Orient triangle normal along outward SDF gradient
       const ax = vertices[a * 3], ay = vertices[a * 3 + 1], az = vertices[a * 3 + 2];
       const bx = vertices[b * 3], by = vertices[b * 3 + 1], bz = vertices[b * 3 + 2];
       const cx = vertices[c * 3], cy = vertices[c * 3 + 1], cz = vertices[c * 3 + 2];
@@ -525,7 +531,6 @@ export class ReconstructionEngine {
       const mx = (ax + bx + cx) / 3;
       const my = (ay + by + cy) / 3;
       const mz = (az + bz + cz) / 3;
-      const eps = Math.min(dx, dy, dz) * 0.35;
       const gx = evalSDF(mx + eps, my, mz) - evalSDF(mx - eps, my, mz);
       const gy = evalSDF(mx, my + eps, mz) - evalSDF(mx, my - eps, mz);
       const gz = evalSDF(mx, my, mz + eps) - evalSDF(mx, my, mz - eps);
@@ -599,6 +604,7 @@ export class ReconstructionEngine {
           }
         }
       }
+      if (k % 10 === 9) await yieldFrame();
     }
 
     const geo = new THREE.BufferGeometry();
@@ -614,8 +620,8 @@ export class ReconstructionEngine {
     const rawPts = comp.spinePoints.map(p => new THREE.Vector3(p.x, p.y, p.z));
     const curve = new THREE.CatmullRomCurve3(rawPts, false, 'centripetal', 0.5);
 
-    const ringSteps = Math.max(16, Math.min(36, rawPts.length * 4));
-    const radialSegs = 18;
+    const ringSteps = Math.max(16, Math.min(32, rawPts.length * 4));
+    const radialSegs = 16;
     const superExp = THREE.MathUtils.clamp(Number(plan.superellipseExp ?? comp.superellipseExp) || 2.0, 1.4, 7.5);
     const aspect = THREE.MathUtils.clamp(Number(plan.crossSectionAspect) || 1.0, 0.45, 2.2);
 
@@ -633,19 +639,16 @@ export class ReconstructionEngine {
       const r1 = Math.min(comp.profileRadii.length - 1, r0 + 1);
       const frac = rIdx - r0;
       let r = THREE.MathUtils.lerp(comp.profileRadii[r0], comp.profileRadii[r1], frac);
-      // Smooth dome taper at very start and end caps
       if (i === 0 || i === ringSteps) r *= 0.35;
-      radii.push(Math.max(0.004, r));
+      radii.push(Math.max(0.005, r));
     }
 
-    // Compute Double-Reflection Rotation-Minimizing Frames (Wang et al.)
     const normals = [];
     const binormals = [];
-
     const t0 = tangents[0];
     const refUp = Math.abs(t0.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-    let n0 = new THREE.Vector3().crossVectors(t0, refUp).normalize();
-    let b0 = new THREE.Vector3().crossVectors(t0, n0).normalize();
+    const n0 = new THREE.Vector3().crossVectors(t0, refUp).normalize();
+    const b0 = new THREE.Vector3().crossVectors(t0, n0).normalize();
     normals.push(n0);
     binormals.push(b0);
 
@@ -671,8 +674,6 @@ export class ReconstructionEngine {
 
     const verts = [];
     const tris = [];
-    const ringStride = radialSegs;
-
     const powerSigned = (v, p) => Math.sign(v) * Math.pow(Math.abs(v), p);
     const expPow = 2 / superExp;
 
@@ -696,34 +697,28 @@ export class ReconstructionEngine {
     }
 
     for (let i = 0; i < ringSteps; i++) {
-      const rowA = i * ringStride;
-      const rowB = (i + 1) * ringStride;
+      const rowA = i * radialSegs;
+      const rowB = (i + 1) * radialSegs;
       for (let j = 0; j < radialSegs; j++) {
         const jNext = (j + 1) % radialSegs;
-        const a = rowA + j;
-        const b = rowA + jNext;
-        const c = rowB + jNext;
-        const d = rowB + j;
+        const a = rowA + j, b = rowA + jNext, c = rowB + jNext, d = rowB + j;
         tris.push(a, b, c, a, c, d);
       }
     }
 
-    // Pole cap vertices for watertight closure
     const startCenterIdx = verts.length / 3;
     const pStart = points[0].clone().addScaledVector(tangents[0], -radii[0] * 0.4);
     verts.push(pStart.x, pStart.y, pStart.z);
     for (let j = 0; j < radialSegs; j++) {
-      const jNext = (j + 1) % radialSegs;
-      tris.push(startCenterIdx, jNext, j);
+      tris.push(startCenterIdx, (j + 1) % radialSegs, j);
     }
 
     const endCenterIdx = verts.length / 3;
     const pEnd = points[ringSteps].clone().addScaledVector(tangents[ringSteps], radii[ringSteps] * 0.4);
     verts.push(pEnd.x, pEnd.y, pEnd.z);
-    const lastRow = ringSteps * ringStride;
+    const lastRow = ringSteps * radialSegs;
     for (let j = 0; j < radialSegs; j++) {
-      const jNext = (j + 1) % radialSegs;
-      tris.push(endCenterIdx, lastRow + j, lastRow + jNext);
+      tris.push(endCenterIdx, lastRow + j, lastRow + ((j + 1) % radialSegs));
     }
 
     const geo = new THREE.BufferGeometry();
@@ -739,7 +734,6 @@ export class ReconstructionEngine {
     const center = new THREE.Vector3(comp.bounds.center.x, comp.bounds.center.y, comp.bounds.center.z);
     const s = comp.bounds.size;
 
-    // Determine revolution axis (vertical Y for vessels/lamps, or shortest axis for wheels)
     let axis = new THREE.Vector3(0, 1, 0);
     let height = s.y;
     let baseRadius = Math.max(s.x, s.z) * 0.5;
@@ -759,13 +753,12 @@ export class ReconstructionEngine {
     const uAxis = new THREE.Vector3().crossVectors(axis, ref).normalize();
     const vAxis = new THREE.Vector3().crossVectors(axis, uAxis).normalize();
 
-    const profileSteps = 18;
-    const radialSegs = 28;
+    const profileSteps = 16;
+    const radialSegs = 24;
     let radiiNorm = Array.isArray(plan.latheProfile) && plan.latheProfile.length >= 3
       ? plan.latheProfile.map(v => THREE.MathUtils.clamp(Number(v) || 0.5, 0.04, 1.35))
       : null;
 
-    // Extract radial silhouette directly from drawn strokes if available
     if (!radiiNorm && comp.strokePoints?.length) {
       const pts = comp.strokePoints.flat();
       const buckets = Array.from({ length: profileSteps + 1 }, () => []);
@@ -774,9 +767,7 @@ export class ReconstructionEngine {
         const hProj = delta.dot(axis);
         const t = THREE.MathUtils.clamp((hProj / Math.max(0.04, height)) + 0.5, 0, 1);
         const rVec = delta.clone().addScaledVector(axis, -hProj);
-        const rDist = rVec.length();
-        const bIdx = Math.round(t * profileSteps);
-        buckets[bIdx].push(rDist);
+        buckets[Math.round(t * profileSteps)].push(rVec.length());
       }
       radiiNorm = buckets.map((arr, idx) => {
         if (arr.length > 0) {
@@ -826,7 +817,6 @@ export class ReconstructionEngine {
       }
     }
 
-    // Bottom & top pole caps
     const botIdx = verts.length / 3;
     verts.push(center.x - axis.x * halfH, center.y - axis.y * halfH, center.z - axis.z * halfH);
     for (let j = 0; j < radialSegs; j++) {
@@ -853,7 +843,6 @@ export class ReconstructionEngine {
     const center = new THREE.Vector3(comp.bounds.center.x, comp.bounds.center.y, comp.bounds.center.z);
     const s = comp.bounds.size;
 
-    // Pick extrusion normal along shortest extent axis
     let normal = new THREE.Vector3(0, 0, 1);
     let depth = s.z;
     if (s.y <= s.x && s.y <= s.z) {
@@ -870,7 +859,6 @@ export class ReconstructionEngine {
 
     let contour2D = [];
     if (comp.strokePoints?.length) {
-      // Take longest closed or open stroke projected onto (uAxis, vAxis)
       const longest = comp.strokePoints.slice().sort((a, b) => b.length - a.length)[0];
       if (longest && longest.length >= 3) {
         for (let i = 0; i < longest.length; i++) {
@@ -884,29 +872,27 @@ export class ReconstructionEngine {
       }
     }
 
-    // Fallback to clean chamfered superellipse contour if stroke was non-planar or sparse
-    if (contour2D.length < 4 || this._hasSelfIntersection2D(contour2D)) {
-      if (contour2D.length >= 4) {
-        warnings.push(`Replaced self-intersecting 2D contour on "${comp.name}" with convex radial contour.`);
-        contour2D = this._convexHull2D(contour2D);
-      } else {
-        const rx = Math.max(0.02, (Math.abs(uAxis.x) * s.x + Math.abs(uAxis.y) * s.y + Math.abs(uAxis.z) * s.z) * 0.48);
-        const ry = Math.max(0.02, (Math.abs(vAxis.x) * s.x + Math.abs(vAxis.y) * s.y + Math.abs(vAxis.z) * s.z) * 0.48);
-        contour2D = [];
-        for (let i = 0; i < 16; i++) {
-          const th = (i / 16) * Math.PI * 2;
-          contour2D.push(new THREE.Vector2(Math.cos(th) * rx, Math.sin(th) * ry));
-        }
+    if (contour2D.length >= 4 && this._hasSelfIntersection2D(contour2D)) {
+      warnings.push(`Replaced self-intersecting 2D contour on "${comp.name}" with convex radial contour.`);
+      contour2D = this._convexHull2D(contour2D);
+    }
+
+    if (contour2D.length < 4 || Math.abs(this._signedArea2D(contour2D)) < 2e-4) {
+      const rx = Math.max(0.025, (Math.abs(uAxis.x) * s.x + Math.abs(uAxis.y) * s.y + Math.abs(uAxis.z) * s.z) * 0.48);
+      const ry = Math.max(0.025, (Math.abs(vAxis.x) * s.x + Math.abs(vAxis.y) * s.y + Math.abs(vAxis.z) * s.z) * 0.48);
+      contour2D = [];
+      for (let i = 0; i < 16; i++) {
+        const th = (i / 16) * Math.PI * 2;
+        contour2D.push(new THREE.Vector2(Math.cos(th) * rx, Math.sin(th) * ry));
       }
     }
 
-    // Ensure CCW winding in 2D
     if (this._signedArea2D(contour2D) < 0) contour2D.reverse();
 
     const shape = new THREE.Shape(contour2D);
     const bevelRatio = THREE.MathUtils.clamp(Number(plan.bevelRatio) || 0.14, 0.02, 0.35);
     const bevelSize = Math.min(depth * 0.35, Math.max(s.x, s.y, s.z) * bevelRatio * 0.25);
-    const extrudeDepth = Math.max(0.015, depth - bevelSize * 2);
+    const extrudeDepth = Math.max(0.018, depth - bevelSize * 2);
 
     const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
       depth: extrudeDepth,
@@ -914,11 +900,10 @@ export class ReconstructionEngine {
       bevelThickness: bevelSize,
       bevelSize,
       bevelSegments: 2,
-      curveSegments: 12
+      curveSegments: 10
     });
     extrudeGeo.center();
 
-    // Rotate from local XY+Z into (uAxis, vAxis, normal) world frame
     const basis = new THREE.Matrix4().makeBasis(uAxis, vAxis, normal);
     extrudeGeo.applyMatrix4(basis);
     extrudeGeo.translate(center.x, center.y, center.z);
@@ -943,12 +928,10 @@ export class ReconstructionEngine {
       return ccw(a, c, d) !== ccw(b, c, d) && ccw(a, b, c) !== ccw(a, b, d);
     };
     for (let i = 0; i < n; i++) {
-      const a = pts[i];
-      const b = pts[(i + 1) % n];
+      const a = pts[i], b = pts[(i + 1) % n];
       for (let j = i + 2; j < n; j++) {
         if (i === 0 && j === n - 1) continue;
-        const c = pts[j];
-        const d = pts[(j + 1) % n];
+        const c = pts[j], d = pts[(j + 1) % n];
         if (segsIntersect(a, b, c, d)) return true;
       }
     }
@@ -986,7 +969,6 @@ export class ReconstructionEngine {
       ? Array.from(rawIndex.array)
       : Array.from({ length: posAttr.count }, (_, i) => i);
 
-    // 1. Spatial-hash vertex welding
     const tol = 1e-5;
     const invTol = 1 / tol;
     const vertMap = new Map();
@@ -994,9 +976,7 @@ export class ReconstructionEngine {
     const remap = new Int32Array(posAttr.count);
 
     for (let i = 0; i < posAttr.count; i++) {
-      const x = posAttr.getX(i);
-      const y = posAttr.getY(i);
-      const z = posAttr.getZ(i);
+      const x = posAttr.getX(i), y = posAttr.getY(i), z = posAttr.getZ(i);
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
         remap[i] = 0;
         continue;
@@ -1011,12 +991,9 @@ export class ReconstructionEngine {
       remap[i] = newIdx;
     }
 
-    // 2. Prune degenerate triangles
     const cleanIndices = [];
     for (let t = 0; t + 2 < rawIndices.length; t += 3) {
-      const a = remap[rawIndices[t]];
-      const b = remap[rawIndices[t + 1]];
-      const c = remap[rawIndices[t + 2]];
+      const a = remap[rawIndices[t]], b = remap[rawIndices[t + 1]], c = remap[rawIndices[t + 2]];
       if (a === b || b === c || a === c) continue;
 
       const ax = weldedVerts[a * 3], ay = weldedVerts[a * 3 + 1], az = weldedVerts[a * 3 + 2];
@@ -1034,13 +1011,10 @@ export class ReconstructionEngine {
       cleanIndices.push(a, b, c);
     }
 
-    // 3. Enforce outward winding via signed mesh volume
     if (forceOutward && cleanIndices.length >= 12) {
       let signedVol6 = 0;
       for (let t = 0; t < cleanIndices.length; t += 3) {
-        const a = cleanIndices[t] * 3;
-        const b = cleanIndices[t + 1] * 3;
-        const c = cleanIndices[t + 2] * 3;
+        const a = cleanIndices[t] * 3, b = cleanIndices[t + 1] * 3, c = cleanIndices[t + 2] * 3;
         const v0x = weldedVerts[a], v0y = weldedVerts[a + 1], v0z = weldedVerts[a + 2];
         const v1x = weldedVerts[b], v1y = weldedVerts[b + 1], v1z = weldedVerts[b + 2];
         const v2x = weldedVerts[c], v2y = weldedVerts[c + 1], v2z = weldedVerts[c + 2];
@@ -1058,14 +1032,11 @@ export class ReconstructionEngine {
       }
     }
 
-    // 4. Taubin shrink-free smoothing (lambda = 0.45, mu = -0.48)
     const vCount = weldedVerts.length / 3;
     if (smoothPasses > 0 && vCount > 4 && cleanIndices.length >= 12) {
       const neighbors = Array.from({ length: vCount }, () => new Set());
       for (let t = 0; t < cleanIndices.length; t += 3) {
-        const a = cleanIndices[t];
-        const b = cleanIndices[t + 1];
-        const c = cleanIndices[t + 2];
+        const a = cleanIndices[t], b = cleanIndices[t + 1], c = cleanIndices[t + 2];
         neighbors[a].add(b); neighbors[a].add(c);
         neighbors[b].add(a); neighbors[b].add(c);
         neighbors[c].add(a); neighbors[c].add(b);
@@ -1077,25 +1048,18 @@ export class ReconstructionEngine {
           const nbrs = neighbors[i];
           const i3 = i * 3;
           if (nbrs.size === 0) {
-            dst[i3] = src[i3];
-            dst[i3 + 1] = src[i3 + 1];
-            dst[i3 + 2] = src[i3 + 2];
+            dst[i3] = src[i3]; dst[i3 + 1] = src[i3 + 1]; dst[i3 + 2] = src[i3 + 2];
             continue;
           }
           let sx = 0, sy = 0, sz = 0;
           for (const n of nbrs) {
             const n3 = n * 3;
-            sx += src[n3];
-            sy += src[n3 + 1];
-            sz += src[n3 + 2];
+            sx += src[n3]; sy += src[n3 + 1]; sz += src[n3 + 2];
           }
           const inv = 1 / nbrs.size;
-          const dx = sx * inv - src[i3];
-          const dy = sy * inv - src[i3 + 1];
-          const dz = sz * inv - src[i3 + 2];
-          dst[i3] = src[i3] + factor * dx;
-          dst[i3 + 1] = src[i3 + 1] + factor * dy;
-          dst[i3 + 2] = src[i3 + 2] + factor * dz;
+          dst[i3] = src[i3] + factor * (sx * inv - src[i3]);
+          dst[i3 + 1] = src[i3 + 1] + factor * (sy * inv - src[i3 + 1]);
+          dst[i3 + 2] = src[i3 + 2] + factor * (sz * inv - src[i3 + 2]);
         }
       };
 
@@ -1162,7 +1126,6 @@ export class ReconstructionEngine {
       warnings.push(`Part "${name}" has ${manifoldReport.nonManifoldEdges} non-manifold edge(s).`);
     }
 
-    // Stage 2 neutral clay-sculpt material (Stage 3 builds full UV + PBR textures)
     const mat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(componentRef.color || '#cbd5e1'),
       roughness: 0.62,
