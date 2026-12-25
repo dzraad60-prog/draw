@@ -104,10 +104,14 @@ export class RefiningEngine {
           return this._fail(errors, warnings);
         }
         onProgress(0.1, 'Stage 3/5 — Querying Gemini 4 Live for PBR & surface detail specs...');
-        const res = await this._queryGeminiRefinementPlan(aiClient, asset, blueprint);
-        const list = res?.args?.partMaterials || [];
-        for (const item of list) {
-          if (item.partId) aiMaterialMap.set(item.partId, item);
+        try {
+          const res = await this._queryGeminiRefinementPlan(aiClient, asset, blueprint);
+          const list = res?.args?.partMaterials || [];
+          for (const item of list) {
+            if (item.partId) aiMaterialMap.set(item.partId, item);
+          }
+        } catch (aiErr) {
+          warnings.push(`Gemini 4 Live Stage 3 tool skipped (${aiErr.message}); deriving PBR maps from Stage 1 material hints.`);
         }
       }
 
@@ -125,7 +129,6 @@ export class RefiningEngine {
 
         const spec = this._resolveMaterialSpec(part, blueprint, aiMaterialMap.get(part.id));
 
-        // 1. Curved Subdivision (keep vertex count Quest-friendly)
         let geo = part.geometry;
         const triCount = (geo.getIndex()?.count || 0) / 3;
         if (spec.subdivide && triCount > 0 && triCount < 4200) {
@@ -133,23 +136,17 @@ export class RefiningEngine {
           await yieldFrame();
         }
 
-        // 2. Procedural 3D Micro-Displacement
         if (spec.displacementScale > 0.0001) {
           this._applyProceduralDisplacement(geo, spec);
         }
 
-        // 3. Recompute clean normals after displacement
         geo.computeVertexNormals();
-
-        // 4. Compute local curvature AO + project drawn stroke colors onto vertices
         const vertexColorData = this._computeCurvatureAndStrokeColors(geo, spec, strokeSamples);
 
-        // 5. Unwrap padded 6-chart Triplanar UV Atlas
         const unwrappedGeo = this._unwrapTriplanarAtlasUVs(geo, vertexColorData);
         geo.dispose();
         await yieldFrame();
 
-        // 6. Synthesize procedural PBR Texture Set (cached by material signature)
         const cacheKey = `${spec.materialType}_${spec.detailPattern}_${spec.primaryHex}_${spec.secondaryHex}_${Math.round(spec.wearImperfections * 10)}_${textureSize}`;
         let maps = textureCache.get(cacheKey);
         if (!maps) {
@@ -157,7 +154,6 @@ export class RefiningEngine {
           textureCache.set(cacheKey, maps);
         }
 
-        // 7. Build standard GLB-compatible MeshPhysicalMaterial
         const pbrMat = new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(0xffffff),
           vertexColors: true,
@@ -250,10 +246,10 @@ export class RefiningEngine {
       `Reconstructed Parts: ${JSON.stringify(partSummaries)}`,
       '',
       'Provide realistic PBR material recipes, anatomical/structural detail patterns, surface imperfections, and displacement scales per partId.',
-      'You MUST invoke the function tool submit_refinement_plan with valid JSON arguments now.'
+      'Invoke submit_refinement_plan with valid JSON arguments now.'
     ].join('\n');
 
-    return aiClient.invokeStageTool('submit_refinement_plan', prompt, [], 35000);
+    return aiClient.invokeStageTool('submit_refinement_plan', prompt, [], 25000);
   }
 
   // ---------------------------------------------------------------------------
@@ -327,10 +323,8 @@ export class RefiningEngine {
     const newVerts = Array.from(pos.array);
     const edgeMidCache = new Map();
 
-    const pA = new THREE.Vector3();
-    const pB = new THREE.Vector3();
-    const nA = new THREE.Vector3();
-    const nB = new THREE.Vector3();
+    const pA = new THREE.Vector3(), pB = new THREE.Vector3();
+    const nA = new THREE.Vector3(), nB = new THREE.Vector3();
     const edge = new THREE.Vector3();
 
     const getMidpoint = (iA, iB) => {
@@ -360,14 +354,8 @@ export class RefiningEngine {
     const arr = idx.array;
     for (let t = 0; t + 2 < arr.length; t += 3) {
       const a = arr[t], b = arr[t + 1], c = arr[t + 2];
-      const mab = getMidpoint(a, b);
-      const mbc = getMidpoint(b, c);
-      const mca = getMidpoint(c, a);
-
-      newIndices.push(a, mab, mca);
-      newIndices.push(mab, b, mbc);
-      newIndices.push(mca, mbc, c);
-      newIndices.push(mab, mbc, mca);
+      const mab = getMidpoint(a, b), mbc = getMidpoint(b, c), mca = getMidpoint(c, a);
+      newIndices.push(a, mab, mca, mab, b, mbc, mca, mbc, c, mab, mbc, mca);
     }
 
     const out = new THREE.BufferGeometry();
@@ -396,19 +384,15 @@ export class RefiningEngine {
 
       let disp = 0;
       if (spec.detailPattern === 'cellular_scales') {
-        const w = this._worley3D(x * freq, y * freq, z * freq);
-        disp = (0.5 - w) * 1.4;
+        disp = (0.5 - this._worley3D(x * freq, y * freq, z * freq)) * 1.4;
       } else if (spec.detailPattern === 'panel_seams') {
         const gx = Math.abs((x * freq) - Math.round(x * freq));
         const gy = Math.abs((y * freq) - Math.round(y * freq));
-        const seam = Math.min(gx, gy);
-        disp = seam < 0.06 ? -0.85 : 0.12 * this._fbm3D(x * 8, y * 8, z * 8);
+        disp = Math.min(gx, gy) < 0.06 ? -0.85 : 0.12 * this._fbm3D(x * 8, y * 8, z * 8);
       } else if (spec.detailPattern === 'anisotropic_grain') {
-        const f = this._fbm3D(x * freq * 0.4, y * freq * 2.2, z * freq * 0.4);
-        disp = (f - 0.5) * 1.1;
+        disp = (this._fbm3D(x * freq * 0.4, y * freq * 2.2, z * freq * 0.4) - 0.5) * 1.1;
       } else {
-        const f = this._fbm3D(x * freq, y * freq, z * freq);
-        disp = (f - 0.5) * 1.2;
+        disp = (this._fbm3D(x * freq, y * freq, z * freq) - 0.5) * 1.2;
       }
 
       pos.setXYZ(i, x + nx * disp * scale, y + ny * disp * scale, z + nz * disp * scale);
@@ -465,18 +449,12 @@ export class RefiningEngine {
       let curvature = 0;
       const nbrs = neighbors[i];
       if (nbrs.length > 0) {
-        let sumProj = 0;
-        let sumLen = 0;
+        let sumProj = 0, sumLen = 0;
         for (let k = 0; k < nbrs.length; k++) {
           const j = nbrs[k];
-          const dx = pos.getX(j) - vx;
-          const dy = pos.getY(j) - vy;
-          const dz = pos.getZ(j) - vz;
+          const dx = pos.getX(j) - vx, dy = pos.getY(j) - vy, dz = pos.getZ(j) - vz;
           const len = Math.hypot(dx, dy, dz);
-          if (len > 1e-6) {
-            sumProj += (dx * nx + dy * ny + dz * nz) / len;
-            sumLen++;
-          }
+          if (len > 1e-6) { sumProj += (dx * nx + dy * ny + dz * nz) / len; sumLen++; }
         }
         if (sumLen > 0) curvature = sumProj / sumLen;
       }
@@ -489,18 +467,13 @@ export class RefiningEngine {
       let b = THREE.MathUtils.lerp(baseCol.b, secCol.b, Math.max(0, curvature) * 0.6);
 
       if (strokeSamples.length > 0) {
-        let wSum = 0;
-        let sr = 0, sg = 0, sb = 0;
-        let minD2 = Infinity;
+        let wSum = 0, sr = 0, sg = 0, sb = 0, minD2 = Infinity;
         for (let s = 0; s < strokeSamples.length; s++) {
           const sp = strokeSamples[s];
           const d2 = (vx - sp.x) ** 2 + (vy - sp.y) ** 2 + (vz - sp.z) ** 2;
           if (d2 < minD2) minD2 = d2;
           const influence = 1 / (d2 + 0.0025);
-          wSum += influence;
-          sr += sp.r * influence;
-          sg += sp.g * influence;
-          sb += sp.b * influence;
+          wSum += influence; sr += sp.r * influence; sg += sp.g * influence; sb += sp.b * influence;
         }
         if (wSum > 0 && minD2 < 0.09) {
           const blend = THREE.MathUtils.clamp(1 - Math.sqrt(minD2) / 0.3, 0.15, 0.72);
@@ -527,16 +500,10 @@ export class RefiningEngine {
     const norm = geometry.getAttribute('normal');
     const idx = geometry.getIndex();
     geometry.computeBoundingBox();
-    const box = geometry.boundingBox;
-    const min = box.min;
-    const size = box.getSize(new THREE.Vector3());
-    const invX = 1 / Math.max(0.02, size.x);
-    const invY = 1 / Math.max(0.02, size.y);
-    const invZ = 1 / Math.max(0.02, size.z);
+    const box = geometry.boundingBox, min = box.min, size = box.getSize(new THREE.Vector3());
+    const invX = 1 / Math.max(0.02, size.x), invY = 1 / Math.max(0.02, size.y), invZ = 1 / Math.max(0.02, size.z);
 
-    const tileW = 1 / 3;
-    const tileH = 1 / 2;
-    const pad = 0.015;
+    const tileW = 1 / 3, tileH = 1 / 2, pad = 0.015;
 
     const getChartId = (nx, ny, nz) => {
       const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
@@ -558,20 +525,12 @@ export class RefiningEngine {
       else if (chart === 4) { u = nx; v = ny; }
       else { u = 1 - nx; v = ny; }
 
-      const col = chart % 3;
-      const row = Math.floor(chart / 3);
-      return [
-        col * tileW + pad + u * (tileW - pad * 2),
-        row * tileH + pad + v * (tileH - pad * 2)
-      ];
+      const col = chart % 3, row = Math.floor(chart / 3);
+      return [col * tileW + pad + u * (tileW - pad * 2), row * tileH + pad + v * (tileH - pad * 2)];
     };
 
     const arr = idx ? idx.array : Array.from({ length: pos.count }, (_, i) => i);
-    const outPos = [];
-    const outNorm = [];
-    const outUV = [];
-    const outCol = [];
-    const outIndices = [];
+    const outPos = [], outNorm = [], outUV = [], outCol = [], outIndices = [];
     const splitVertCache = new Map();
 
     const getSplitVertex = (origIdx, chartId) => {
@@ -600,12 +559,7 @@ export class RefiningEngine {
       const fny = norm.getY(ia) + norm.getY(ib) + norm.getY(ic);
       const fnz = norm.getZ(ia) + norm.getZ(ib) + norm.getZ(ic);
       const chart = getChartId(fnx, fny, fnz);
-
-      outIndices.push(
-        getSplitVertex(ia, chart),
-        getSplitVertex(ib, chart),
-        getSplitVertex(ic, chart)
-      );
+      outIndices.push(getSplitVertex(ia, chart), getSplitVertex(ib, chart), getSplitVertex(ic, chart));
     }
 
     const outGeo = new THREE.BufferGeometry();
@@ -632,7 +586,7 @@ export class RefiningEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // 5. Async Chunked Procedural PBR Texture Synthesis (Fast Integer Hash)
+  // 5. Async Chunked Procedural PBR Texture Synthesis
   // ---------------------------------------------------------------------------
   async _generatePBRTextureSet(spec, size = 256) {
     const heightField = new Float32Array(size * size);
@@ -658,26 +612,21 @@ export class RefiningEngine {
       const ny = y / size;
       for (let x = 0; x < size; x++) {
         const nx = x / size;
-        const idx = y * size + x;
-        const p4 = idx * 4;
+        const idx = y * size + x, p4 = idx * 4;
 
         let h = 0.5;
         if (spec.detailPattern === 'cellular_scales') {
-          const w = this._worley2DTileable(nx * 14, ny * 14, 14);
-          h = 1.0 - Math.min(1, w * 1.45);
+          h = 1.0 - Math.min(1, this._worley2DTileable(nx * 14, ny * 14, 14) * 1.45);
         } else if (spec.detailPattern === 'panel_seams') {
           const gx = Math.min((nx * 6) % 1, 1 - ((nx * 6) % 1));
           const gy = Math.min((ny * 6) % 1, 1 - ((ny * 6) % 1));
-          const seam = Math.min(gx, gy);
-          h = seam < 0.025 ? 0.15 : 0.65 + 0.15 * this._fbm2D(nx * 12, ny * 12);
+          h = Math.min(gx, gy) < 0.025 ? 0.15 : 0.65 + 0.15 * this._fbm2D(nx * 12, ny * 12);
         } else if (spec.detailPattern === 'anisotropic_grain') {
           h = 0.35 + this._fbm2D(nx * 6, ny * 42) * 0.55;
         } else if (spec.detailPattern === 'hammered_pitting') {
-          const pits = this._worley2DTileable(nx * 16, ny * 16, 16);
-          h = 0.4 + pits * 0.45 + 0.15 * this._fbm2D(nx * 20, ny * 20);
+          h = 0.4 + this._worley2DTileable(nx * 16, ny * 16, 16) * 0.45 + 0.15 * this._fbm2D(nx * 20, ny * 20);
         } else if (spec.detailPattern === 'organic_pores') {
-          const pores = this._worley2DTileable(nx * 22, ny * 22, 22);
-          h = 0.45 + Math.min(1, pores * 1.3) * 0.35 + 0.2 * this._fbm2D(nx * 14, ny * 14);
+          h = 0.45 + Math.min(1, this._worley2DTileable(nx * 22, ny * 22, 22) * 1.3) * 0.35 + 0.2 * this._fbm2D(nx * 14, ny * 14);
         } else {
           h = 0.5 + 0.06 * this._fbm2D(nx * 10, ny * 10);
         }
@@ -690,27 +639,16 @@ export class RefiningEngine {
         h = THREE.MathUtils.clamp(h, 0, 1);
         heightField[idx] = h;
 
-        const microShade = 0.80 + h * 0.26;
-        const val = Math.round(THREE.MathUtils.clamp(microShade * 255, 0, 255));
-        albedoImg.data[p4] = val;
-        albedoImg.data[p4 + 1] = val;
-        albedoImg.data[p4 + 2] = val;
+        const val = Math.round(THREE.MathUtils.clamp((0.80 + h * 0.26) * 255, 0, 255));
+        albedoImg.data[p4] = albedoImg.data[p4 + 1] = albedoImg.data[p4 + 2] = val;
         albedoImg.data[p4 + 3] = 255;
 
-        const roughMod = THREE.MathUtils.clamp(0.75 + (1 - h) * 0.45 + (wear * 0.12 * (this._fbm2D(nx * 28, ny * 28) - 0.5)), 0.2, 1.0);
-        const rByte = Math.round(roughMod * 255);
-        roughImg.data[p4] = rByte;
-        roughImg.data[p4 + 1] = rByte;
-        roughImg.data[p4 + 2] = rByte;
+        const rByte = Math.round(THREE.MathUtils.clamp(0.75 + (1 - h) * 0.45 + (wear * 0.12 * (this._fbm2D(nx * 28, ny * 28) - 0.5)), 0.2, 1.0) * 255);
+        roughImg.data[p4] = roughImg.data[p4 + 1] = roughImg.data[p4 + 2] = rByte;
         roughImg.data[p4 + 3] = 255;
 
-        const mMod = spec.metalnessBase > 0.1
-          ? THREE.MathUtils.clamp(0.85 + (1 - h) * 0.15, 0.4, 1.0)
-          : 1.0;
-        const mByte = Math.round(mMod * 255);
-        metalImg.data[p4] = mByte;
-        metalImg.data[p4 + 1] = mByte;
-        metalImg.data[p4 + 2] = mByte;
+        const mByte = Math.round((spec.metalnessBase > 0.1 ? THREE.MathUtils.clamp(0.85 + (1 - h) * 0.15, 0.4, 1.0) : 1.0) * 255);
+        metalImg.data[p4] = metalImg.data[p4 + 1] = metalImg.data[p4 + 2] = mByte;
         metalImg.data[p4 + 3] = 255;
       }
 
@@ -727,28 +665,17 @@ export class RefiningEngine {
     const normalImg = normalCtx.createImageData(size, size);
     const strength = 3.2;
 
-    const sampleH = (x, y) => {
-      const wx = ((x % size) + size) % size;
-      const wy = ((y % size) + size) % size;
-      return heightField[wy * size + wx];
-    };
+    const sampleH = (x, y) => heightField[(((y % size) + size) % size) * size + (((x % size) + size) % size)];
 
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
-        const tl = sampleH(x - 1, y - 1);
-        const t  = sampleH(x,     y - 1);
-        const tr = sampleH(x + 1, y - 1);
-        const l  = sampleH(x - 1, y);
-        const r  = sampleH(x + 1, y);
-        const bl = sampleH(x - 1, y + 1);
-        const b  = sampleH(x,     y + 1);
-        const br = sampleH(x + 1, y + 1);
+        const tl = sampleH(x - 1, y - 1), t = sampleH(x, y - 1), tr = sampleH(x + 1, y - 1);
+        const l = sampleH(x - 1, y), r = sampleH(x + 1, y);
+        const bl = sampleH(x - 1, y + 1), b = sampleH(x, y + 1), br = sampleH(x + 1, y + 1);
 
         const dX = (tr + 2 * r + br) - (tl + 2 * l + bl);
         const dY = (bl + 2 * b + br) - (tl + 2 * t + tr);
-        const nx = -dX * strength;
-        const ny = -dY * strength;
-        const nz = 1.0;
+        const nx = -dX * strength, ny = -dY * strength, nz = 1.0;
         const invLen = 1 / Math.hypot(nx, ny, nz);
 
         const p4 = (y * size + x) * 4;
@@ -762,8 +689,7 @@ export class RefiningEngine {
 
     const makeTex = (canvas, isColor = false) => {
       const tex = new THREE.CanvasTexture(canvas);
-      tex.wrapS = THREE.RepeatWrapping;
-      tex.wrapT = THREE.RepeatWrapping;
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
       if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
       tex.needsUpdate = true;
       return tex;
@@ -781,49 +707,33 @@ export class RefiningEngine {
   // 6. Validation Gate
   // ---------------------------------------------------------------------------
   _validateRefinedAsset(asset) {
-    const errors = [];
-    const warnings = [];
-
+    const errors = [], warnings = [];
     for (const part of asset.parts) {
-      const geo = part.geometry;
-      const pos = geo.getAttribute('position');
-      const norm = geo.getAttribute('normal');
-      const uv = geo.getAttribute('uv');
-      const tangent = geo.getAttribute('tangent');
-      const mat = part.mesh.material;
-
-      if (!pos || !norm || !uv) {
-        errors.push(`Refined part "${part.name}" is missing required attributes (position/normal/uv).`);
-        continue;
-      }
-      if (!tangent) {
-        warnings.push(`Part "${part.name}" lacks tangent attribute.`);
-      }
+      const geo = part.geometry, pos = geo.getAttribute('position'), norm = geo.getAttribute('normal'), uv = geo.getAttribute('uv');
+      const tangent = geo.getAttribute('tangent'), mat = part.mesh.material;
+      if (!pos || !norm || !uv) { errors.push(`Refined part "${part.name}" missing required attributes.`); continue; }
+      if (!tangent) warnings.push(`Part "${part.name}" lacks tangent attribute.`);
 
       const stride = Math.max(1, Math.floor(uv.count / 200));
       for (let i = 0; i < uv.count; i += stride) {
         const u = uv.getX(i), v = uv.getY(i);
         if (!Number.isFinite(u) || !Number.isFinite(v) || u < -0.01 || u > 1.01 || v < -0.01 || v > 1.01) {
-          errors.push(`Part "${part.name}" has invalid UV coordinates (${u}, ${v}).`);
-          break;
+          errors.push(`Part "${part.name}" has invalid UV coordinates (${u}, ${v}).`); break;
         }
         const nx = norm.getX(i), ny = norm.getY(i), nz = norm.getZ(i);
         if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) {
-          errors.push(`Part "${part.name}" contains NaN normals.`);
-          break;
+          errors.push(`Part "${part.name}" contains NaN normals.`); break;
         }
       }
-
       if (!mat || !mat.map || !mat.normalMap || !mat.roughnessMap) {
         errors.push(`Part "${part.name}" failed PBR texture generation.`);
       }
     }
-
     return { valid: errors.length === 0, errors, warnings };
   }
 
   // ---------------------------------------------------------------------------
-  // Fast Bit-Mixed Integer Noise Primitives (~10x faster than Math.sin hashes)
+  // Fast Bit-Mixed Integer Noise Primitives
   // ---------------------------------------------------------------------------
   _hash3(ix, iy, iz) {
     let h = Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263) + Math.imul(iz | 0, 2147483647);
@@ -835,35 +745,19 @@ export class RefiningEngine {
   _noise3D(x, y, z) {
     const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
     const fx = x - ix, fy = y - iy, fz = z - iz;
-    const ux = fx * fx * (3 - 2 * fx);
-    const uy = fy * fy * (3 - 2 * fy);
-    const uz = fz * fz * (3 - 2 * fz);
-
-    const n000 = this._hash3(ix, iy, iz);
-    const n100 = this._hash3(ix + 1, iy, iz);
-    const n010 = this._hash3(ix, iy + 1, iz);
-    const n110 = this._hash3(ix + 1, iy + 1, iz);
-    const n001 = this._hash3(ix, iy, iz + 1);
-    const n101 = this._hash3(ix + 1, iy, iz + 1);
-    const n011 = this._hash3(ix, iy + 1, iz + 1);
-    const n111 = this._hash3(ix + 1, iy + 1, iz + 1);
-
-    const nx00 = n000 + (n100 - n000) * ux;
-    const nx10 = n010 + (n110 - n010) * ux;
-    const nx01 = n001 + (n101 - n001) * ux;
-    const nx11 = n011 + (n111 - n011) * ux;
-    const nxy0 = nx00 + (nx10 - nx00) * uy;
-    const nxy1 = nx01 + (nx11 - nx01) * uy;
-    return nxy0 + (nxy1 - nxy0) * uz;
+    const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy), uz = fz * fz * (3 - 2 * fz);
+    const n000 = this._hash3(ix, iy, iz), n100 = this._hash3(ix + 1, iy, iz);
+    const n010 = this._hash3(ix, iy + 1, iz), n110 = this._hash3(ix + 1, iy + 1, iz);
+    const n001 = this._hash3(ix, iy, iz + 1), n101 = this._hash3(ix + 1, iy, iz + 1);
+    const n011 = this._hash3(ix, iy + 1, iz + 1), n111 = this._hash3(ix + 1, iy + 1, iz + 1);
+    const nx00 = n000 + (n100 - n000) * ux, nx10 = n010 + (n110 - n010) * ux;
+    const nx01 = n001 + (n101 - n001) * ux, nx11 = n011 + (n111 - n011) * ux;
+    return (nx00 + (nx10 - nx00) * uy) + ((nx01 + (nx11 - nx01) * uy) - (nx00 + (nx10 - nx00) * uy)) * uz;
   }
 
   _fbm3D(x, y, z) {
     let val = 0, amp = 0.5, freq = 1;
-    for (let o = 0; o < 3; o++) {
-      val += amp * this._noise3D(x * freq, y * freq, z * freq);
-      freq *= 2.03;
-      amp *= 0.5;
-    }
+    for (let o = 0; o < 3; o++) { val += amp * this._noise3D(x * freq, y * freq, z * freq); freq *= 2.03; amp *= 0.5; }
     return val;
   }
 
@@ -874,9 +768,7 @@ export class RefiningEngine {
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
           const cx = ix + dx, cy = iy + dy, cz = iz + dz;
-          const px = cx + this._hash3(cx, cy, cz);
-          const py = cy + this._hash3(cx + 17, cy + 31, cz + 7);
-          const pz = cz + this._hash3(cx + 53, cy + 11, cz + 43);
+          const px = cx + this._hash3(cx, cy, cz), py = cy + this._hash3(cx + 17, cy + 31, cz + 7), pz = cz + this._hash3(cx + 53, cy + 11, cz + 43);
           const d2 = (px - x) ** 2 + (py - y) ** 2 + (pz - z) ** 2;
           if (d2 < minD2) minD2 = d2;
         }
@@ -895,16 +787,11 @@ export class RefiningEngine {
   _fbm2D(x, y) {
     let val = 0, amp = 0.5, freq = 1;
     for (let o = 0; o < 3; o++) {
-      const sx = x * freq, sy = y * freq;
-      const ix = Math.floor(sx), iy = Math.floor(sy);
-      const fx = sx - ix, fy = sy - iy;
-      const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
-      const a = this._hash2(ix, iy), b = this._hash2(ix + 1, iy);
-      const c = this._hash2(ix, iy + 1), d = this._hash2(ix + 1, iy + 1);
-      const n = a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
-      val += amp * n;
-      freq *= 2.02;
-      amp *= 0.5;
+      const sx = x * freq, sy = y * freq, ix = Math.floor(sx), iy = Math.floor(sy);
+      const fx = sx - ix, fy = sy - iy, ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+      const a = this._hash2(ix, iy), b = this._hash2(ix + 1, iy), c = this._hash2(ix, iy + 1), d = this._hash2(ix + 1, iy + 1);
+      val += amp * (a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy);
+      freq *= 2.02; amp *= 0.5;
     }
     return val;
   }
@@ -914,10 +801,8 @@ export class RefiningEngine {
     let minD2 = 9.0;
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
-        const cx = ((ix + dx) % period + period) % period;
-        const cy = ((iy + dy) % period + period) % period;
-        const ox = ix + dx + this._hash2(cx, cy);
-        const oy = iy + dy + this._hash2(cx + 29, cy + 71);
+        const cx = ((ix + dx) % period + period) % period, cy = ((iy + dy) % period + period) % period;
+        const ox = ix + dx + this._hash2(cx, cy), oy = iy + dy + this._hash2(cx + 29, cy + 71);
         const d2 = (ox - x) ** 2 + (oy - y) ** 2;
         if (d2 < minD2) minD2 = d2;
       }

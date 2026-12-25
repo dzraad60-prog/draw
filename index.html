@@ -267,7 +267,7 @@
     }
 
     .telemetry-panel {
-      width: 330px;
+      width: 340px;
       max-height: 190px;
       overflow-y: auto;
       font-size: 11px;
@@ -471,9 +471,6 @@
     import { PhysicsEngine } from './physics.js';
     import { RiggingEngine } from './rig.js';
 
-    // -------------------------------------------------------------------------
-    // Constants & Palette
-    // -------------------------------------------------------------------------
     const PALETTE = [
       '#f8fafc', '#ef4444', '#f97316', '#eab308', '#22c55e',
       '#06b6d4', '#3b82f6', '#8b5cf6', '#92400e', '#334155'
@@ -487,7 +484,7 @@
     const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
 
     // -------------------------------------------------------------------------
-    // Gemini 4 Live WebSocket Client (Turn-Synchronized BidiGenerateContent)
+    // Gemini 4 Live WebSocket Client (BLOCKING Tools + Clean Turn Barrier)
     // -------------------------------------------------------------------------
     class Gemini4LiveClient {
       constructor({ secret, authType = 'apiKey' }) {
@@ -500,6 +497,7 @@
         this.nextAudioTime = 0;
         this.activeTurnTranscript = '';
         this._pendingTool = null;
+        this._awaitingPostToolIdle = null;
       }
 
       getWebSocketUrl() {
@@ -519,6 +517,12 @@
         }
         const url = this.getWebSocketUrl();
 
+        // Mark all function declarations BLOCKING (supported on gemini-4-live in default/MINIMAL mode)
+        const blockingDeclarations = toolDeclarations.map(td => ({
+          ...td,
+          behavior: 'BLOCKING'
+        }));
+
         return new Promise((resolve, reject) => {
           const timeout = setTimeout(() => {
             reject(new Error('Gemini 4 Live connection timed out after 15 seconds.'));
@@ -532,7 +536,7 @@
                 model: 'models/gemini-4-live',
                 generationConfig: {
                   responseModalities: ['AUDIO'],
-                  temperature: 0.25,
+                  temperature: 0.2,
                   speechConfig: {
                     voiceConfig: {
                       prebuiltVoiceConfig: { voiceName: 'Kore' }
@@ -544,7 +548,7 @@
                   parts: [{ text: systemInstructionText }]
                 },
                 tools: [{
-                  functionDeclarations: toolDeclarations
+                  functionDeclarations: blockingDeclarations
                 }]
               }
             };
@@ -565,7 +569,6 @@
               const p = this._pendingTool;
               this._pendingTool = null;
               clearTimeout(p.timer);
-              clearTimeout(p.postToolTimer);
               p.reject(new Error(`WebSocket closed (${ev.code}) during "${p.expectedToolName}".`));
             }
           };
@@ -600,7 +603,7 @@
                   }
                 }
               }
-              if (sc.turnComplete || sc.interrupted) {
+              if (sc.turnComplete || sc.interrupted || sc.generationComplete) {
                 this._handleTurnComplete();
               }
             }
@@ -639,14 +642,17 @@
           if (this.nextAudioTime < now) this.nextAudioTime = now + 0.02;
           src.start(this.nextAudioTime);
           this.nextAudioTime += buffer.duration;
-        } catch {
-          // Non-fatal audio decode fallback
-        }
+        } catch {}
       }
 
       async invokeStageTool(expectedToolName, promptText, imageParts = [], timeoutMs = 45000) {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
           throw new Error('Gemini 4 Live WebSocket is not open.');
+        }
+
+        // Wait cleanly if previous post-tool turn is still finishing its audio
+        if (this._awaitingPostToolIdle) {
+          await this._awaitingPostToolIdle;
         }
 
         this.activeTurnTranscript = '';
@@ -655,7 +661,6 @@
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             if (this._pendingTool) {
-              clearTimeout(this._pendingTool.postToolTimer);
               this._pendingTool = null;
             }
             reject(new Error(`Gemini 4 Live timed out waiting for tool call "${expectedToolName}".`));
@@ -663,10 +668,9 @@
 
           this._pendingTool = {
             expectedToolName,
-            retriesLeft: 1,
+            retriesLeft: 2,
             capturedResult: null,
             timer,
-            postToolTimer: null,
             resolve: (result) => {
               clearTimeout(timer);
               resolve(result);
@@ -694,7 +698,7 @@
           responses.push({
             id: call.id,
             name: call.name,
-            response: { status: 'ok', tool: call.name, instruction: 'Give a one-sentence confirmation and end turn.' }
+            response: { result: 'ok' }
           });
           if (this._pendingTool && call.name === this._pendingTool.expectedToolName) {
             matchedCall = call;
@@ -713,32 +717,37 @@
             args: matchedCall.args || {},
             transcript: this.activeTurnTranscript.trim()
           };
-          // Wait cleanly for the server's post-tool turnComplete before advancing to the next stage,
-          // so Turn N's turnComplete never collides with Turn N+1!
-          // Safety fallback resolves after 3.5s if the model stays silent after toolResponse.
-          clearTimeout(p.postToolTimer);
-          p.postToolTimer = setTimeout(() => {
-            if (this._pendingTool === p && p.capturedResult) {
-              this._pendingTool = null;
-              p.resolve(p.capturedResult);
-            }
-          }, 3500);
+          // Wait cleanly for server's post-tool turnComplete via a turn barrier
+          // (only resolves early after 9s if server stays silent, never 3.5s)
+          let resolveBarrier;
+          this._awaitingPostToolIdle = new Promise(res => {
+            resolveBarrier = res;
+            setTimeout(res, 9000);
+          });
+          this._awaitingPostToolIdle._done = resolveBarrier;
+          this._pendingTool = null;
+          p.resolve(p.capturedResult);
         }
       }
 
       _handleTurnComplete() {
+        // Release post-tool barrier if we were waiting for previous turn's audio to finish
+        if (this._awaitingPostToolIdle) {
+          const done = this._awaitingPostToolIdle._done;
+          this._awaitingPostToolIdle = null;
+          if (done) done();
+        }
+
         const p = this._pendingTool;
         if (!p) return;
 
-        // Normal completion of a tool-calling turn
         if (p.capturedResult) {
-          clearTimeout(p.postToolTimer);
           this._pendingTool = null;
           p.resolve(p.capturedResult);
           return;
         }
 
-        // Model spoke without calling the required tool -> give 1 deterministic nudge
+        // Model spoke without calling the requested tool -> nudge firmly up to 2 times
         if (p.retriesLeft > 0 && this.ws?.readyState === WebSocket.OPEN) {
           p.retriesLeft--;
           this.activeTurnTranscript = '';
@@ -747,7 +756,7 @@
               turns: [{
                 role: 'user',
                 parts: [{
-                  text: `STOP speaking and immediately call the function tool "${p.expectedToolName}" with valid JSON arguments now.`
+                  text: `DO NOT reply in speech only. Invoke the function tool "${p.expectedToolName}" right now with valid JSON arguments.`
                 }]
               }],
               turnComplete: true
@@ -763,15 +772,14 @@
       }
 
       close() {
+        if (this._awaitingPostToolIdle?._done) this._awaitingPostToolIdle._done();
+        this._awaitingPostToolIdle = null;
         if (this._pendingTool) {
           clearTimeout(this._pendingTool.timer);
-          clearTimeout(this._pendingTool.postToolTimer);
           this._pendingTool = null;
         }
         if (this.ws) {
-          try {
-            this.ws.close(1000, 'Session finished');
-          } catch {}
+          try { this.ws.close(1000, 'Session finished'); } catch {}
           this.ws = null;
         }
         this.setupDone = false;
@@ -783,7 +791,6 @@
     // Main Application State & Three.js + WebXR Setup
     // -------------------------------------------------------------------------
     const container = document.getElementById('canvas-container');
-    // Removing preserveDrawingBuffer: true avoids expensive framebuffer copies in Quest/WebXR
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     renderer.setSize(window.innerWidth, window.innerHeight);
@@ -811,8 +818,7 @@
     controls.dampingFactor = 0.08;
     controls.update();
 
-    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.7);
-    scene.add(hemiLight);
+    scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.7));
 
     const dirLight = new THREE.DirectionalLight(0xffffff, 2.1);
     dirLight.position.set(2.5, 4.2, 2.8);
@@ -831,7 +837,6 @@
     rimLight.position.set(-2.5, 2.0, -2.5);
     scene.add(rimLight);
 
-    // Adjustable Floor & Studio Grid
     const floorGeo = new THREE.CircleGeometry(6, 48);
     floorGeo.rotateX(-Math.PI / 2);
     const floorMat = new THREE.MeshStandardMaterial({
@@ -855,9 +860,6 @@
     generatedGroup.name = 'GeneratedObjectRoot';
     scene.add(generatedGroup);
 
-    // -------------------------------------------------------------------------
-    // State & Modules
-    // -------------------------------------------------------------------------
     const savedFloorY = THREE.MathUtils.clamp(parseFloat(localStorage.getItem(STORAGE_KEY_FLOOR)) || 0, 0, 1.8);
 
     const state = {
@@ -925,18 +927,14 @@
       floorValEl.textContent = `${state.floorY.toFixed(2)}m`;
       localStorage.setItem(STORAGE_KEY_FLOOR, String(state.floorY));
       updateVRHud();
-      if (logChange) {
-        logTelemetry(`Floor height set to ${state.floorY.toFixed(2)}m.`);
-      }
+      if (logChange) logTelemetry(`Floor height set to ${state.floorY.toFixed(2)}m.`);
     }
 
     function snapFloorToDrawing() {
       let minY = Infinity;
       if (state.strokes.length > 0) {
         for (const s of state.strokes) {
-          for (const p of s.points) {
-            if (p.y < minY) minY = p.y;
-          }
+          for (const p of s.points) if (p.y < minY) minY = p.y;
         }
       } else if (state.finalExportRoot) {
         const box = new THREE.Box3().setFromObject(state.finalExportRoot);
@@ -1012,10 +1010,7 @@
     }
     loadSettings();
 
-    btnSettings.addEventListener('click', () => {
-      loadSettings();
-      modal.classList.add('open');
-    });
+    btnSettings.addEventListener('click', () => { loadSettings(); modal.classList.add('open'); });
     document.getElementById('btn-close-modal').addEventListener('click', () => modal.classList.remove('open'));
     document.getElementById('btn-clear-secret').addEventListener('click', () => {
       localStorage.removeItem(STORAGE_KEY_SECRET);
@@ -1040,14 +1035,13 @@
     // -------------------------------------------------------------------------
     function beginStroke(worldPoint, radius = state.brushSize, color = state.selectedColor) {
       if (state.isTransforming) return;
-      const stroke = {
+      state.activeStroke = {
         id: `stroke_${Date.now()}_${state.strokes.length}`,
         color,
         radius,
         points: [{ x: worldPoint.x, y: worldPoint.y, z: worldPoint.z, t: performance.now() }],
         mesh: null
       };
-      state.activeStroke = stroke;
     }
 
     function appendStrokePoint(worldPoint) {
@@ -1055,9 +1049,7 @@
       if (!stroke) return;
       const prev = stroke.points[stroke.points.length - 1];
       const dist = Math.hypot(worldPoint.x - prev.x, worldPoint.y - prev.y, worldPoint.z - prev.z);
-      const minStep = Math.max(0.005, stroke.radius * 0.35);
-      if (dist < minStep) return;
-
+      if (dist < Math.max(0.005, stroke.radius * 0.35)) return;
       stroke.points.push({ x: worldPoint.x, y: worldPoint.y, z: worldPoint.z, t: performance.now() });
       rebuildStrokeMesh(stroke);
     }
@@ -1133,14 +1125,8 @@
     }
 
     function clearGeneratedScene() {
-      if (state.activePhysics) {
-        state.activePhysics.dispose?.();
-        state.activePhysics = null;
-      }
-      if (state.activeRig) {
-        state.activeRig.dispose?.();
-        state.activeRig = null;
-      }
+      if (state.activePhysics) { state.activePhysics.dispose?.(); state.activePhysics = null; }
+      if (state.activeRig) { state.activeRig.dispose?.(); state.activeRig = null; }
       state.finalExportRoot = null;
       while (generatedGroup.children.length > 0) {
         const obj = generatedGroup.children[0];
@@ -1162,14 +1148,9 @@
     btnClear.addEventListener('click', clearWorkspace);
 
     // -------------------------------------------------------------------------
-    // Desktop 3D Freehand Drawing (Left-Drag draws, Right-Drag orbits)
+    // Desktop 3D Freehand Drawing
     // -------------------------------------------------------------------------
-    controls.mouseButtons = {
-      LEFT: null,
-      MIDDLE: THREE.MOUSE.DOLLY,
-      RIGHT: THREE.MOUSE.ROTATE
-    };
-
+    controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2();
 
@@ -1189,10 +1170,7 @@
       camera.getWorldDirection(camDir);
       state.drawPlane.setFromNormalAndCoplanarPoint(camDir.negate(), controls.target);
       const pt = getDesktopDrawPoint(e.clientX, e.clientY);
-      if (pt) {
-        state.isDesktopDrawing = true;
-        beginStroke(pt);
-      }
+      if (pt) { state.isDesktopDrawing = true; beginStroke(pt); }
     });
 
     renderer.domElement.addEventListener('pointermove', (e) => {
@@ -1202,10 +1180,7 @@
     });
 
     window.addEventListener('pointerup', () => {
-      if (state.isDesktopDrawing) {
-        state.isDesktopDrawing = false;
-        endStroke();
-      }
+      if (state.isDesktopDrawing) { state.isDesktopDrawing = false; endStroke(); }
     });
 
     // -------------------------------------------------------------------------
@@ -1252,7 +1227,6 @@
 
       vrHotspots.length = 0;
 
-      // Color palette
       PALETTE.forEach((hex, idx) => {
         const x = 26 + idx * 46;
         const y = 80;
@@ -1268,15 +1242,10 @@
         vrHotspots.push({
           uMin: x / 512, uMax: (x + 34) / 512,
           vMin: 1 - (y + 34) / 420, vMax: 1 - y / 420,
-          action: () => {
-            state.selectedColor = hex;
-            updateBrushTipVisual();
-            updateVRHud();
-          }
+          action: () => { state.selectedColor = hex; updateBrushTipVisual(); updateVRHud(); }
         });
       });
 
-      // Brush slider bar
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '14px sans-serif';
       ctx.fillText(`Brush: ${(state.brushSize * 100).toFixed(1)}cm   |   Floor: ${state.floorY.toFixed(2)}m`, 26, 144);
@@ -1298,7 +1267,6 @@
         }
       });
 
-      // Floor level buttons row
       const floorBtns = [
         { label: 'Floor -', x: 26, w: 140, action: () => setFloorHeight(state.floorY - 0.15, true) },
         { label: 'Snap Floor', x: 185, w: 140, action: () => snapFloorToDrawing() },
@@ -1322,7 +1290,6 @@
         });
       });
 
-      // Action buttons row
       const btns = [
         { label: 'Undo', x: 26, w: 140, action: () => undoLastStroke() },
         { label: 'Clear', x: 185, w: 140, action: () => clearWorkspace() },
@@ -1391,23 +1358,17 @@
         new THREE.Vector3(0, 0, 0),
         new THREE.Vector3(0, 0, -0.5)
       ]);
-      const rayLine = new THREE.Line(
+      ctrl.add(new THREE.Line(
         rayGeo,
         new THREE.LineBasicMaterial({ color: 0x4cc9f0, transparent: true, opacity: 0.45 })
-      );
-      ctrl.add(rayLine);
+      ));
 
       if (i === 0) ctrl.add(vrHudMesh);
-
-      ctrl.addEventListener('squeezestart', () => {
-        handleSideTriggerPressed(`XR Controller ${i} squeeze`);
-      });
-
+      ctrl.addEventListener('squeezestart', () => handleSideTriggerPressed(`XR Controller ${i} squeeze`));
       scene.add(ctrl);
       controllers.push(ctrl);
     }
 
-    // Apply saved floor height after UI & VR HUD initialize
     setFloorHeight(state.floorY, false);
 
     let currentXRSession = null;
@@ -1416,15 +1377,9 @@
         logTelemetry('WebXR not available in this browser. Use Desktop 3D mode or Meta Quest Browser.', 'warn');
         return;
       }
-      if (currentXRSession) {
-        await currentXRSession.end();
-        return;
-      }
+      if (currentXRSession) { await currentXRSession.end(); return; }
       const supported = await navigator.xr.isSessionSupported('immersive-vr');
-      if (!supported) {
-        logTelemetry('immersive-vr is not supported on this device.', 'warn');
-        return;
-      }
+      if (!supported) { logTelemetry('immersive-vr is not supported on this device.', 'warn'); return; }
       const session = await navigator.xr.requestSession('immersive-vr', {
         optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
       });
@@ -1503,84 +1458,85 @@
     }
 
     // -------------------------------------------------------------------------
-    // Multi-Angle Offscreen Stroke Capture Using Existing Renderer (No 2nd Context!)
+    // Fast 384x96 4-View Colored Strip Renderer (Inspired by ai_mode.txt)
+    // Zero WebGL context switching, zero GPU stall, ~12KB JPEG
     // -------------------------------------------------------------------------
-    function captureStrokeViews(strokes) {
-      const sizePx = 384;
+    function captureStrokeStrip(strokes) {
+      const PW = 96;
+      const cv = document.createElement('canvas');
+      cv.width = PW * 4;
+      cv.height = PW;
+      const ctx = cv.getContext('2d');
+
       const box = new THREE.Box3();
       strokes.forEach(s => s.points.forEach(p => box.expandByPoint(new THREE.Vector3(p.x, p.y, p.z))));
       const center = box.getCenter(new THREE.Vector3());
       const size = box.getSize(new THREE.Vector3());
-      const maxDim = Math.max(0.25, size.x, size.y, size.z);
-      const dist = maxDim * 1.95;
+      const maxDim = Math.max(0.12, size.x, size.y, size.z);
+      const scale = (PW * 0.78) / maxDim;
 
-      const rt = new THREE.WebGLRenderTarget(sizePx, sizePx, {
-        minFilter: THREE.LinearFilter,
-        magFilter: THREE.LinearFilter,
-        format: THREE.RGBAFormat
-      });
-
-      const offScene = new THREE.Scene();
-      offScene.background = new THREE.Color(0x0f172a);
-      offScene.add(new THREE.AmbientLight(0xffffff, 1.3));
-      const dl = new THREE.DirectionalLight(0xffffff, 1.2);
-      dl.position.set(2, 3, 2);
-      offScene.add(dl);
-      strokeGroup.children.forEach(m => offScene.add(m.clone()));
-
-      const offCam = new THREE.PerspectiveCamera(42, 1, 0.02, 50);
-      const viewSpecs = [
-        { name: 'front', offset: new THREE.Vector3(0, 0, dist) },
-        { name: 'right_side', offset: new THREE.Vector3(dist, 0, 0) },
-        { name: 'top', offset: new THREE.Vector3(0, dist, 0.001) },
-        { name: 'iso_three_quarter', offset: new THREE.Vector3(dist * 0.72, dist * 0.52, dist * 0.72) }
+      const UP = new THREE.Vector3(0, 1, 0);
+      const az = 0.62, el = 0.44;
+      const views = [
+        { name: 'FRONT', ox: 0,      f: new THREE.Vector3(0, 0, -1), up: UP },
+        { name: 'SIDE',  ox: PW,     f: new THREE.Vector3(-1, 0, 0), up: UP },
+        { name: 'TOP',   ox: PW * 2, f: new THREE.Vector3(0, -1, 0), up: new THREE.Vector3(0, 0, -1) },
+        { name: '3/4',   ox: PW * 3, f: new THREE.Vector3(-Math.sin(az) * Math.cos(el), -Math.sin(el), -Math.cos(az) * Math.cos(el)), up: UP }
       ];
 
-      const pixelBuf = new Uint8Array(sizePx * sizePx * 4);
-      const canvas2d = document.createElement('canvas');
-      canvas2d.width = sizePx;
-      canvas2d.height = sizePx;
-      const ctx2d = canvas2d.getContext('2d');
-      const tmpCanvas = document.createElement('canvas');
-      tmpCanvas.width = sizePx;
-      tmpCanvas.height = sizePx;
-      const tmpCtx = tmpCanvas.getContext('2d');
-      const imgData = tmpCtx.createImageData(sizePx, sizePx);
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(0, 0, PW * 4, PW);
 
-      const prevTarget = renderer.getRenderTarget();
-      const prevXrEnabled = renderer.xr.enabled;
-      renderer.xr.enabled = false;
+      for (const v of views) {
+        const right = new THREE.Vector3().crossVectors(v.f, v.up).normalize();
+        const up = new THREE.Vector3().crossVectors(right, v.f).normalize();
 
-      const views = viewSpecs.map(v => {
-        offCam.position.copy(center).add(v.offset);
-        offCam.lookAt(center);
-        offCam.updateMatrixWorld();
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(v.ox, 0, PW, PW);
+        ctx.clip();
 
-        renderer.setRenderTarget(rt);
-        renderer.clear();
-        renderer.render(offScene, offCam);
-        renderer.readRenderTargetPixels(rt, 0, 0, sizePx, sizePx, pixelBuf);
+        // Depth-sort stroke segments back-to-front per view
+        const segs = [];
+        for (const s of strokes) {
+          const col = s.color || '#38bdf8';
+          const lineW = Math.max(2.5, Math.min(10, (s.radius || 0.018) * 2 * scale));
+          for (let i = 0; i < s.points.length - 1; i++) {
+            const a = s.points[i];
+            const b = s.points[i + 1];
+            const ax = a.x - center.x, ay = a.y - center.y, azp = a.z - center.z;
+            const bx = b.x - center.x, by = b.y - center.y, bzp = b.z - center.z;
+            const sx1 = v.ox + PW * 0.5 + (ax * right.x + ay * right.y + azp * right.z) * scale;
+            const sy1 = PW * 0.5 - (ax * up.x + ay * up.y + azp * up.z) * scale;
+            const sx2 = v.ox + PW * 0.5 + (bx * right.x + by * right.y + bzp * right.z) * scale;
+            const sy2 = PW * 0.5 - (bx * up.x + by * up.y + bzp * up.z) * scale;
+            const depth = ((ax + bx) * v.f.x + (ay + by) * v.f.y + (azp + bzp) * v.f.z) * 0.5;
+            segs.push({ depth, sx1, sy1, sx2, sy2, col, lineW });
+          }
+        }
 
-        imgData.data.set(pixelBuf);
-        tmpCtx.putImageData(imgData, 0, 0);
-        // WebGL readPixels is bottom-up, flip vertically onto final canvas
-        ctx2d.save();
-        ctx2d.scale(1, -1);
-        ctx2d.drawImage(tmpCanvas, 0, -sizePx);
-        ctx2d.restore();
+        segs.sort((p, q) => q.depth - p.depth);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (const sg of segs) {
+          ctx.strokeStyle = sg.col;
+          ctx.lineWidth = sg.lineW;
+          ctx.beginPath();
+          ctx.moveTo(sg.sx1, sg.sy1);
+          ctx.lineTo(sg.sx2, sg.sy2);
+          ctx.stroke();
+        }
 
-        const dataUrl = canvas2d.toDataURL('image/png');
-        return {
-          name: v.name,
-          mimeType: 'image/png',
-          base64: dataUrl.split(',')[1]
-        };
-      });
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.fillText(v.name, v.ox + 5, 12);
+        ctx.restore();
+        ctx.strokeStyle = '#64748b';
+        ctx.strokeRect(v.ox + 0.5, 0.5, PW - 1, PW - 1);
+      }
 
-      renderer.setRenderTarget(prevTarget);
-      renderer.xr.enabled = prevXrEnabled;
-      rt.dispose();
-      return views;
+      const dataUrl = cv.toDataURL('image/jpeg', 0.85);
+      return [{ name: 'four_view_strip', mimeType: 'image/jpeg', base64: dataUrl.split(',')[1] }];
     }
 
     // -------------------------------------------------------------------------
@@ -1653,8 +1609,8 @@
             allToolDeclarations,
             [
               'You are an expert 3D computational geometry, anatomy, industrial design, physics, and rigging director.',
-              'The user drew a 3D object in VR air space. Across 5 sequential stages, you will receive multi-angle renders and 3D stroke telemetry.',
-              'CRITICAL RULE: In EVERY stage, you MUST invoke the exact requested function tool with valid JSON parameters before ending your turn. Keep spoken confirmation brief (1 short sentence).'
+              'The user drew a 3D object in VR air space. Across 5 sequential stages, you will receive a 4-view strip (FRONT | SIDE | TOP | 3/4) and 3D stroke telemetry.',
+              'CRITICAL RULE: On EVERY turn, you MUST call the exact requested function tool with complete JSON arguments. Never answer with speech alone.'
             ].join(' '),
             (chunk) => {
               if (chunk.trim()) logTelemetry(`Gemini 4 Live: ${chunk.trim()}`);
@@ -1665,7 +1621,7 @@
           logTelemetry('Running in Local Geometric Reconstruction Mode (AI disabled).', 'warn');
         }
 
-        const views = captureStrokeViews(serializedStrokes);
+        const views = captureStrokeStrip(serializedStrokes);
         await nextFrame();
 
         // STAGE 1: Recognition & Shaping
@@ -1679,10 +1635,7 @@
           aiClient,
           mode
         }, {
-          onProgress: (p, msg) => {
-            setProgress(12 + p * 10, msg);
-            vfx.setStage(1, p);
-          }
+          onProgress: (p, msg) => { setProgress(12 + p * 10, msg); vfx.setStage(1, p); }
         });
 
         if (!stage1Result.ok) throw new Error(`Stage 1 failed: ${stage1Result.errors.join('; ')}`);
@@ -1703,10 +1656,7 @@
           aiClient,
           mode
         }, {
-          onProgress: (p, msg) => {
-            setProgress(28 + p * 18, msg);
-            vfx.setStage(2, p);
-          }
+          onProgress: (p, msg) => { setProgress(28 + p * 18, msg); vfx.setStage(2, p); }
         });
 
         if (!stage2Result.ok) throw new Error(`Stage 2 failed: ${stage2Result.errors.join('; ')}`);
@@ -1728,12 +1678,9 @@
           strokes: serializedStrokes,
           aiClient,
           mode,
-          textureSize: renderer.xr.isPresenting ? 256 : 256
+          textureSize: 256
         }, {
-          onProgress: (p, msg) => {
-            setProgress(50 + p * 18, msg);
-            vfx.setStage(3, p);
-          }
+          onProgress: (p, msg) => { setProgress(50 + p * 18, msg); vfx.setStage(3, p); }
         });
 
         if (!stage3Result.ok) throw new Error(`Stage 3 failed: ${stage3Result.errors.join('; ')}`);
@@ -1755,10 +1702,7 @@
           aiClient,
           mode
         }, {
-          onProgress: (p, msg) => {
-            setProgress(72 + p * 12, msg);
-            vfx.setStage(4, p);
-          }
+          onProgress: (p, msg) => { setProgress(72 + p * 12, msg); vfx.setStage(4, p); }
         });
 
         if (!stage4Result.ok) throw new Error(`Stage 4 failed: ${stage4Result.errors.join('; ')}`);
@@ -1781,10 +1725,7 @@
           aiClient,
           mode
         }, {
-          onProgress: (p, msg) => {
-            setProgress(86 + p * 12, msg);
-            vfx.setStage(5, p);
-          }
+          onProgress: (p, msg) => { setProgress(86 + p * 12, msg); vfx.setStage(5, p); }
         });
 
         if (!stage5Result.ok) throw new Error(`Stage 5 failed: ${stage5Result.errors.join('; ')}`);
@@ -1858,9 +1799,6 @@
     }
     btnExport.addEventListener('click', exportFinalGLB);
 
-    // -------------------------------------------------------------------------
-    // Resize & Render Loop
-    // -------------------------------------------------------------------------
     window.addEventListener('resize', () => {
       camera.aspect = window.innerWidth / window.innerHeight;
       camera.updateProjectionMatrix();
@@ -1871,20 +1809,13 @@
       const dt = Math.min(0.05, Math.max(0.001, (now - state.lastTime) / 1000));
       state.lastTime = now;
 
-      if (renderer.xr.isPresenting) {
-        pollXRControllers();
-      } else {
-        controls.update();
-      }
+      if (renderer.xr.isPresenting) pollXRControllers();
+      else controls.update();
 
       vfx.update(dt, now * 0.001);
 
-      if (state.activePhysics && !state.isTransforming) {
-        state.activePhysics.step(dt);
-      }
-      if (state.activeRig && !state.isTransforming) {
-        state.activeRig.update(dt, now * 0.001);
-      }
+      if (state.activePhysics && !state.isTransforming) state.activePhysics.step(dt);
+      if (state.activeRig && !state.isTransforming) state.activeRig.update(dt, now * 0.001);
 
       renderer.render(scene, camera);
     });

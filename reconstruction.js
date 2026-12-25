@@ -6,12 +6,17 @@ const yieldFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
  * ReconstructionEngine (Stage 2 — Reconstruction)
  * -----------------------------------------------
  * Converts Stage 1 volumetric blueprints + raw 3D strokes into clean,
- * watertight, manifold 3D triangle meshes (no fake primitive placeholders).
+ * watertight, manifold 3D triangle meshes using a background Web Worker
+ * for SDF Surface Nets + Taubin smoothing, plus RMF Loft, Lathe/Shell,
+ * and Planar Bevel Extrusion.
  */
 export class ReconstructionEngine {
   constructor() {
     this.stage = 2;
     this.stageName = 'Reconstruction';
+    this._worker = null;
+    this._wid = 0;
+    this._pending = new Map();
   }
 
   getToolDeclaration() {
@@ -34,7 +39,7 @@ export class ReconstructionEngine {
                 componentId: { type: 'STRING' },
                 generator: {
                   type: 'STRING',
-                  enum: ['sdf_marching_cubes', 'rmf_loft', 'lathe_revolve', 'bevel_extrude']
+                  enum: ['sdf_marching_cubes', 'rmf_loft', 'lathe_revolve', 'shell_revolve', 'bevel_extrude']
                 },
                 blendSmoothness: {
                   type: 'NUMBER',
@@ -59,7 +64,7 @@ export class ReconstructionEngine {
                 latheProfile: {
                   type: 'ARRAY',
                   items: { type: 'NUMBER' },
-                  description: 'Normalized radial multipliers [0.05..1.2] from bottom to top for lathe_revolve.'
+                  description: 'Normalized radial multipliers [0.05..1.2] from bottom to top for lathe_revolve / shell_revolve.'
                 }
               },
               required: ['componentId', 'generator']
@@ -93,10 +98,14 @@ export class ReconstructionEngine {
           return this._fail(errors, warnings);
         }
         onProgress(0.12, 'Stage 2/5 — Consulting Gemini 4 Live for topology & surface plan...');
-        const planRes = await this._queryGeminiReconstructionPlan(aiClient, blueprint);
-        const plans = planRes?.args?.partPlans || [];
-        for (const p of plans) {
-          if (p.componentId) aiPlanMap.set(p.componentId, p);
+        try {
+          const planRes = await this._queryGeminiReconstructionPlan(aiClient, blueprint);
+          const plans = planRes?.args?.partPlans || [];
+          for (const p of plans) {
+            if (p.componentId) aiPlanMap.set(p.componentId, p);
+          }
+        } catch (aiErr) {
+          warnings.push(`Gemini 4 Live Stage 2 tool skipped (${aiErr.message}); using Stage 1 AI blueprint parameters.`);
         }
       }
 
@@ -126,19 +135,16 @@ export class ReconstructionEngine {
       const totalJobs = sdfGroups.size + individualComps.length;
       let completedJobs = 0;
 
-      // 1. Fused SDF Blend Groups (organic bodies, overlapping parts)
+      // 1. Fused SDF Blend Groups (executed off-thread in Surface Nets Web Worker)
       for (const [groupName, groupComps] of sdfGroups.entries()) {
         onProgress(
           0.3 + (completedJobs / Math.max(1, totalJobs)) * 0.55,
           `Stage 2/5 — Extracting fused SDF manifold "${groupName}"...`
         );
 
-        let geo = await this._reconstructSDFGroup(groupComps, warnings);
-        const smoothPasses = Math.max(
-          2,
-          Math.min(6, Math.round(groupComps[0]._plan.smoothingPasses ?? 3))
-        );
-        geo = this._cleanAndRepairGeometry(geo, { smoothPasses, forceOutward: true });
+        const smoothPasses = Math.max(1, Math.min(6, Math.round(groupComps[0]._plan.smoothingPasses ?? 3)));
+        let geo = await this._reconstructSDFGroupWorker(groupComps, smoothPasses, warnings);
+        geo = this._cleanAndRepairGeometry(geo, { smoothPasses: 0, forceOutward: true });
 
         const primary = groupComps.find(c => c.role === 'core') || groupComps[0];
         const part = this._packageMeshPart({
@@ -174,18 +180,21 @@ export class ReconstructionEngine {
         if (gen === 'rmf_loft') {
           geo = this._reconstructRMFLoft(comp, comp._plan);
           defaultSmooth = 1;
-        } else if (gen === 'lathe_revolve') {
-          geo = this._reconstructLathe(comp, comp._plan);
+        } else if (gen === 'lathe_revolve' || gen === 'shell_revolve') {
+          geo = this._reconstructLathe(comp, comp._plan, gen === 'shell_revolve');
           defaultSmooth = 1;
         } else if (gen === 'bevel_extrude') {
           geo = this._reconstructBevelExtrude(comp, comp._plan, warnings);
           defaultSmooth = 0;
         } else {
-          geo = await this._reconstructSDFGroup([comp], warnings);
-          defaultSmooth = 3;
+          const passesW = Math.max(1, Math.min(6, Math.round(comp._plan.smoothingPasses ?? 3)));
+          geo = await this._reconstructSDFGroupWorker([comp], passesW, warnings);
+          defaultSmooth = 0;
         }
 
-        const passes = Math.max(0, Math.min(6, Math.round(comp._plan.smoothingPasses ?? defaultSmooth)));
+        const passes = gen === 'sdf_marching_cubes'
+          ? 0
+          : Math.max(0, Math.min(6, Math.round(comp._plan.smoothingPasses ?? defaultSmooth)));
         geo = this._cleanAndRepairGeometry(geo, { smoothPasses: passes, forceOutward: true });
 
         const part = this._packageMeshPart({
@@ -283,13 +292,14 @@ export class ReconstructionEngine {
       '',
       'Choose the optimal surface reconstruction generator and parameters per component:',
       '- sdf_marching_cubes: continuous organic bodies, overlapping fused volumes.',
-      '- rmf_loft: limbs, tails, horns, necks, pipes, curved arms/tentacles, bananas/tubes.',
-      '- lathe_revolve: radially symmetric parts (vessels, wheels, lamps, cups, domes).',
+      '- rmf_loft: limbs, tails, horns, necks, pipes, curved fruits (banana), curved arms/tentacles.',
+      '- lathe_revolve: solid radially symmetric parts (wheels, vases, domes, lamps).',
+      '- shell_revolve: hollow open-top vessels (cups, bowls, hats, helmets).',
       '- bevel_extrude: planar mechanical plates, wings, blades, furniture panels.',
-      'You MUST invoke the function tool submit_reconstruction_plan with valid JSON arguments now.'
+      'Invoke submit_reconstruction_plan with valid JSON arguments now.'
     ].join('\n');
 
-    return aiClient.invokeStageTool('submit_reconstruction_plan', prompt, [], 35000);
+    return aiClient.invokeStageTool('submit_reconstruction_plan', prompt, [], 25000);
   }
 
   _snapConnectedEndpoints(blueprint) {
@@ -325,12 +335,252 @@ export class ReconstructionEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // GENERATOR 1: Implicit SDF + Marching Tetrahedra (Async Chunked + Voxel-Safe)
+  // GENERATOR 1: Background Web Worker SDF + Surface Nets + Taubin Smoothing
   // ---------------------------------------------------------------------------
-  async _reconstructSDFGroup(components, warnings) {
+  _getSDFWorker() {
+    if (this._worker) return this._worker;
+
+    function sdfWorkerMain() {
+      'use strict';
+      self.onmessage = function (e) {
+        var d = e.data;
+        try {
+          var res = runSDF(d);
+          self.postMessage({ id: d.id, ok: true, out: res.out }, res.tr);
+        } catch (err) {
+          self.postMessage({ id: d.id, ok: false, err: String((err && err.message) || err) });
+        }
+      };
+
+      function smin(a, b, k) {
+        if (k <= 0) return Math.min(a, b);
+        var h = Math.max(k - Math.abs(a - b), 0) / k;
+        return Math.min(a, b) - h * h * k * 0.25;
+      }
+
+      function runSDF(d) {
+        var primitives = d.primitives;
+        if (!primitives || !primitives.length) throw new Error('empty SDF primitives');
+        var min = d.min, max = d.max;
+        var ext = [Math.max(0.08, max[0] - min[0]), Math.max(0.08, max[1] - min[1]), Math.max(0.08, max[2] - min[2])];
+        var maxDim = Math.max(ext[0], ext[1], ext[2]);
+        var res = d.res || 30;
+        var cell = maxDim / (res - 5);
+        var minGridR = cell * 0.72;
+
+        var ox = min[0] - 2 * cell, oy = min[1] - 2 * cell, oz = min[2] - 2 * cell;
+        var nx = Math.max(10, Math.min(36, Math.ceil(ext[0] / cell) + 5));
+        var ny = Math.max(10, Math.min(36, Math.ceil(ext[1] / cell) + 5));
+        var nz = Math.max(10, Math.min(36, Math.ceil(ext[2] / cell) + 5));
+
+        var f = new Float32Array(nx * ny * nz).fill(1000);
+        var lim = function (v, n) { return v < 0 ? 0 : (v > n - 1 ? n - 1 : v); };
+
+        for (var p = 0; p < primitives.length; p++) {
+          var pr = primitives[p];
+          var smoothK = Math.max(0.004, pr.smoothK || 0.03);
+          var pad = smoothK + 2 * cell;
+          var x0, x1, y0, y1, z0, z1;
+
+          if (pr.type === 'capsule') {
+            var rMax = Math.max(pr.rA, pr.rB, minGridR) + pad;
+            x0 = lim(Math.floor((Math.min(pr.ax, pr.bx) - rMax - ox) / cell), nx);
+            x1 = lim(Math.ceil((Math.max(pr.ax, pr.bx) + rMax - ox) / cell), nx);
+            y0 = lim(Math.floor((Math.min(pr.ay, pr.by) - rMax - oy) / cell), ny);
+            y1 = lim(Math.ceil((Math.max(pr.ay, pr.by) + rMax - oy) / cell), ny);
+            z0 = lim(Math.floor((Math.min(pr.az, pr.bz) - rMax - oz) / cell), nz);
+            z1 = lim(Math.ceil((Math.max(pr.az, pr.bz) + rMax - oz) / cell), nz);
+
+            var rA = Math.max(pr.rA, minGridR), rB = Math.max(pr.rB, minGridR);
+            var abx = pr.bx - pr.ax, aby = pr.by - pr.ay, abz = pr.bz - pr.az;
+            var l2 = abx * abx + aby * aby + abz * abz;
+            var asp = pr.aspect || 1.0;
+
+            for (var z = z0; z <= z1; z++) {
+              var pz = oz + z * cell;
+              for (var y = y0; y <= y1; y++) {
+                var py = oy + y * cell;
+                var base = nx * (y + ny * z);
+                for (var x = x0; x <= x1; x++) {
+                  var px = ox + x * cell;
+                  var apx = px - pr.ax, apy = py - pr.ay, apz = pz - pr.az;
+                  var t = l2 > 1e-12 ? (apx * abx + apy * aby + apz * abz) / l2 : 0;
+                  if (t < 0) t = 0; else if (t > 1) t = 1;
+                  var dx = apx - abx * t, dy = apy - aby * t, dz = (apz - abz * t) / asp;
+                  var dp = Math.sqrt(dx * dx + dy * dy + dz * dz) - (rA + (rB - rA) * t);
+                  var q = base + x;
+                  f[q] = smin(f[q], dp, smoothK);
+                }
+              }
+            }
+          } else {
+            var rx = Math.max(pr.rx, minGridR), ry = Math.max(pr.ry, minGridR), rz = Math.max(pr.rz, minGridR);
+            x0 = lim(Math.floor((pr.cx - rx - pad - ox) / cell), nx);
+            x1 = lim(Math.ceil((pr.cx + rx + pad - ox) / cell), nx);
+            y0 = lim(Math.floor((pr.cy - ry - pad - oy) / cell), ny);
+            y1 = lim(Math.ceil((pr.cy + ry + pad - oy) / cell), ny);
+            z0 = lim(Math.floor((pr.cz - rz - pad - oz) / cell), nz);
+            z1 = lim(Math.ceil((pr.cz + rz + pad - oz) / cell), nz);
+
+            for (var z = z0; z <= z1; z++) {
+              var pz = oz + z * cell;
+              for (var y = y0; y <= y1; y++) {
+                var py = oy + y * cell;
+                var base = nx * (y + ny * z);
+                for (var x = x0; x <= x1; x++) {
+                  var px = ox + x * cell;
+                  var qx = (px - pr.cx) / rx, qy = (py - pr.cy) / ry, qz = (pz - pr.cz) / rz;
+                  var k0 = Math.sqrt(qx * qx + qy * qy + qz * qz);
+                  var dp;
+                  if (k0 < 1e-6) dp = -Math.min(rx, ry, rz);
+                  else {
+                    var k1 = Math.sqrt((qx / rx) * (qx / rx) + (qy / ry) * (qy / ry) + (qz / rz) * (qz / rz));
+                    dp = k0 * (k0 - 1.0) / Math.max(1e-6, k1);
+                  }
+                  var q = base + x;
+                  f[q] = smin(f[q], dp, smoothK);
+                }
+              }
+            }
+          }
+        }
+
+        // Surface Nets dual vertex placement
+        var cellV = new Int32Array(nx * ny * nz).fill(-1);
+        var pos = [], vc = 0, vals = new Float32Array(8);
+        var i, j, k;
+        for (k = 0; k < nz - 1; k++) {
+          for (j = 0; j < ny - 1; j++) {
+            for (i = 0; i < nx - 1; i++) {
+              var mask = 0, c8;
+              for (c8 = 0; c8 < 8; c8++) {
+                var v = f[(i + (c8 & 1)) + nx * ((j + ((c8 >> 1) & 1)) + ny * (k + ((c8 >> 2) & 1)))];
+                vals[c8] = v;
+                if (v < 0) mask |= (1 << c8);
+              }
+              if (mask === 0 || mask === 255) continue;
+              var sx = 0, sy = 0, sz = 0, ne = 0;
+              for (c8 = 0; c8 < 8; c8++) {
+                for (var bit = 0; bit < 3; bit++) {
+                  if (c8 & (1 << bit)) continue;
+                  var c9 = c8 | (1 << bit);
+                  if (((mask >> c8) & 1) === ((mask >> c9) & 1)) continue;
+                  var t = vals[c8] / (vals[c8] - vals[c9]);
+                  sx += (c8 & 1) + ((c9 & 1) - (c8 & 1)) * t;
+                  sy += ((c8 >> 1) & 1) + (((c9 >> 1) & 1) - ((c8 >> 1) & 1)) * t;
+                  sz += ((c8 >> 2) & 1) + (((c9 >> 2) & 1) - ((c8 >> 2) & 1)) * t;
+                  ne++;
+                }
+              }
+              pos.push(ox + (i + sx / ne) * cell, oy + (j + sy / ne) * cell, oz + (k + sz / ne) * cell);
+              cellV[i + nx * (j + ny * k)] = vc++;
+            }
+          }
+        }
+
+        var tri = [];
+        function cid(p) {
+          return (p[0] < 0 || p[1] < 0 || p[2] < 0 || p[0] > nx - 2 || p[1] > ny - 2 || p[2] > nz - 2)
+            ? -1
+            : cellV[p[0] + nx * (p[1] + ny * p[2])];
+        }
+
+        for (k = 0; k < nz; k++) {
+          for (j = 0; j < ny; j++) {
+            for (i = 0; i < nx; i++) {
+              var inside = f[i + nx * (j + ny * k)] < 0;
+              for (var ax = 0; ax < 3; ax++) {
+                var x1 = i + (ax === 0 ? 1 : 0), y1 = j + (ax === 1 ? 1 : 0), z1 = k + (ax === 2 ? 1 : 0);
+                if (x1 >= nx || y1 >= ny || z1 >= nz || inside === (f[x1 + nx * (y1 + ny * z1)] < 0)) continue;
+                var bI = (ax + 1) % 3, cI = (ax + 2) % 3, pArr = [i, j, k];
+                var qQuad = [[0, 0], [1, 0], [1, 1], [0, 1]].map(function (o2) {
+                  var pp = pArr.slice();
+                  pp[bI] += o2[0] - 1;
+                  pp[cI] += o2[1] - 1;
+                  return cid(pp);
+                });
+                if (qQuad[0] < 0 || qQuad[1] < 0 || qQuad[2] < 0 || qQuad[3] < 0) continue;
+                if (!inside) qQuad.reverse();
+                tri.push(qQuad[0], qQuad[1], qQuad[2], qQuad[0], qQuad[2], qQuad[3]);
+              }
+            }
+          }
+        }
+
+        if (!tri.length) throw new Error('no surface extracted');
+
+        var P = new Float32Array(pos), T = new Uint32Array(tri), nV = P.length / 3, nT = T.length / 3;
+        var vol = 0;
+        for (i = 0; i < nT; i++) {
+          var a0 = T[i * 3] * 3, b0 = T[i * 3 + 1] * 3, c0 = T[i * 3 + 2] * 3;
+          vol += P[a0] * (P[b0 + 1] * P[c0 + 2] - P[b0 + 2] * P[c0 + 1]) -
+                 P[a0 + 1] * (P[b0] * P[c0 + 2] - P[b0 + 2] * P[c0]) +
+                 P[a0 + 2] * (P[b0] * P[c0 + 1] - P[b0 + 1] * P[c0]);
+        }
+        if (vol < 0) {
+          for (i = 0; i < nT; i++) {
+            var tmp = T[i * 3 + 1];
+            T[i * 3 + 1] = T[i * 3 + 2];
+            T[i * 3 + 2] = tmp;
+          }
+        }
+
+        // Taubin shrink-free smoothing inside worker
+        var iters = d.smoothPasses == null ? 3 : d.smoothPasses;
+        if (iters > 0) {
+          var deg = new Int32Array(nV + 1);
+          for (i = 0; i < nT * 3; i++) deg[T[i] + 1] += 2;
+          for (i = 0; i < nV; i++) deg[i + 1] += deg[i];
+          var fill = new Int32Array(nV), adj = new Int32Array(deg[nV]);
+          for (i = 0; i < nT; i++) {
+            for (var e = 0; e < 3; e++) {
+              var va = T[i * 3 + e], vb = T[i * 3 + (e + 1) % 3], vc2 = T[i * 3 + (e + 2) % 3];
+              adj[deg[va] + fill[va]++] = vb;
+              adj[deg[va] + fill[va]++] = vc2;
+            }
+          }
+          var Q = new Float32Array(P.length);
+          for (var it = 0; it < iters * 2; it++) {
+            var lam = (it & 1) ? -0.51 : 0.48;
+            for (i = 0; i < nV; i++) {
+              var s0 = deg[i], s1 = deg[i + 1], ax2 = 0, ay2 = 0, az2 = 0, cnt = s1 - s0;
+              if (cnt === 0) { Q[i * 3] = P[i * 3]; Q[i * 3 + 1] = P[i * 3 + 1]; Q[i * 3 + 2] = P[i * 3 + 2]; continue; }
+              for (var m = s0; m < s1; m++) {
+                ax2 += P[adj[m] * 3]; ay2 += P[adj[m] * 3 + 1]; az2 += P[adj[m] * 3 + 2];
+              }
+              Q[i * 3] = P[i * 3] + lam * (ax2 / cnt - P[i * 3]);
+              Q[i * 3 + 1] = P[i * 3 + 1] + lam * (ay2 / cnt - P[i * 3 + 1]);
+              Q[i * 3 + 2] = P[i * 3 + 2] + lam * (az2 / cnt - P[i * 3 + 2]);
+            }
+            P.set(Q);
+          }
+        }
+
+        return { out: { positions: P, indices: T }, tr: [P.buffer, T.buffer] };
+      }
+    }
+
+    const url = URL.createObjectURL(new Blob(['(' + sdfWorkerMain.toString() + ')();'], { type: 'application/javascript' }));
+    this._worker = new Worker(url);
+    setTimeout(() => URL.revokeObjectURL(url), 8000);
+    this._worker.onmessage = (e) => {
+      const m = e.data;
+      const p = this._pending.get(m.id);
+      if (!p) return;
+      this._pending.delete(m.id);
+      m.ok ? p.res(m.out) : p.rej(new Error(m.err));
+    };
+    this._worker.onerror = () => {
+      this._pending.forEach(p => p.rej(new Error('SDF Worker error')));
+      this._pending.clear();
+    };
+    return this._worker;
+  }
+
+  async _reconstructSDFGroupWorker(components, smoothPasses, warnings) {
     const primitives = [];
-    const min = new THREE.Vector3(Infinity, Infinity, Infinity);
-    const max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
 
     for (const comp of components) {
       const smoothK = THREE.MathUtils.clamp(Number(comp._plan?.blendSmoothness) || 0.035, 0.008, 0.11);
@@ -339,49 +589,44 @@ export class ReconstructionEngine {
       const aspect = THREE.MathUtils.clamp(Number(comp._plan?.crossSectionAspect) || 1.0, 0.45, 2.2);
 
       for (let i = 0; i < spine.length - 1; i++) {
-        const a = new THREE.Vector3(spine[i].x, spine[i].y, spine[i].z);
-        const b = new THREE.Vector3(spine[i + 1].x, spine[i + 1].y, spine[i + 1].z);
-        const rA = Math.max(0.014, radii[i] || 0.03);
-        const rB = Math.max(0.014, radii[i + 1] || rA);
-
+        const a = spine[i], b = spine[i + 1];
+        const rA = Math.max(0.012, radii[i] || 0.03);
+        const rB = Math.max(0.012, radii[i + 1] || rA);
         const pad = Math.max(rA, rB) + smoothK * 2.0 + 0.03;
-        min.x = Math.min(min.x, a.x - pad, b.x - pad);
-        min.y = Math.min(min.y, a.y - pad, b.y - pad);
-        min.z = Math.min(min.z, a.z - pad, b.z - pad);
-        max.x = Math.max(max.x, a.x + pad, b.x + pad);
-        max.y = Math.max(max.y, a.y + pad, b.y + pad);
-        max.z = Math.max(max.z, a.z + pad, b.z + pad);
+
+        min[0] = Math.min(min[0], a.x - pad, b.x - pad);
+        min[1] = Math.min(min[1], a.y - pad, b.y - pad);
+        min[2] = Math.min(min[2], a.z - pad, b.z - pad);
+        max[0] = Math.max(max[0], a.x + pad, b.x + pad);
+        max[1] = Math.max(max[1], a.y + pad, b.y + pad);
+        max[2] = Math.max(max[2], a.z + pad, b.z + pad);
 
         primitives.push({
-          type: 'tapered_capsule',
+          type: 'capsule',
           ax: a.x, ay: a.y, az: a.z,
           bx: b.x, by: b.y, bz: b.z,
-          rA, rB,
-          smoothK,
-          aspect
+          rA, rB, smoothK, aspect
         });
       }
 
       if (comp.role === 'core' || comp.role === 'head' || comp.role === 'shell') {
-        const c = comp.bounds.center;
-        const s = comp.bounds.size;
+        const c = comp.bounds.center, s = comp.bounds.size;
         const rx = Math.max(0.025, s.x * 0.42);
         const ry = Math.max(0.025, s.y * 0.42);
         const rz = Math.max(0.025, s.z * 0.42);
         const pad = Math.max(rx, ry, rz) + smoothK * 2.0 + 0.03;
 
-        min.x = Math.min(min.x, c.x - pad);
-        min.y = Math.min(min.y, c.y - pad);
-        min.z = Math.min(min.z, c.z - pad);
-        max.x = Math.max(max.x, c.x + pad);
-        max.y = Math.max(max.y, c.y + pad);
-        max.z = Math.max(max.z, c.z + pad);
+        min[0] = Math.min(min[0], c.x - pad);
+        min[1] = Math.min(min[1], c.y - pad);
+        min[2] = Math.min(min[2], c.z - pad);
+        max[0] = Math.max(max[0], c.x + pad);
+        max[1] = Math.max(max[1], c.y + pad);
+        max[2] = Math.max(max[2], c.z + pad);
 
         primitives.push({
           type: 'ellipsoid',
           cx: c.x, cy: c.y, cz: c.z,
-          rx, ry, rz,
-          smoothK
+          rx, ry, rz, smoothK
         });
       }
     }
@@ -391,225 +636,25 @@ export class ReconstructionEngine {
       return new THREE.BufferGeometry();
     }
 
-    const size = new THREE.Vector3().subVectors(max, min);
-    const maxDim = Math.max(0.1, size.x, size.y, size.z);
-    // Balanced 28..34 resolution (~2.2x faster than 44^3 while remaining smooth)
-    const baseRes = 28;
-    const nx = Math.max(12, Math.min(34, Math.ceil((size.x / maxDim) * baseRes)));
-    const ny = Math.max(12, Math.min(34, Math.ceil((size.y / maxDim) * baseRes)));
-    const nz = Math.max(12, Math.min(34, Math.ceil((size.z / maxDim) * baseRes)));
-
-    const dx = size.x / nx;
-    const dy = size.y / ny;
-    const dz = size.z / nz;
-    // Guarantee thin primitives never slip between voxel lattice points
-    const minVoxelSafeR = Math.max(dx, dy, dz) * 0.72;
-    for (const pr of primitives) {
-      if (pr.type === 'tapered_capsule') {
-        pr.rA = Math.max(pr.rA, minVoxelSafeR);
-        pr.rB = Math.max(pr.rB, minVoxelSafeR);
-      } else {
-        pr.rx = Math.max(pr.rx, minVoxelSafeR);
-        pr.ry = Math.max(pr.ry, minVoxelSafeR);
-        pr.rz = Math.max(pr.rz, minVoxelSafeR);
-      }
-    }
-
-    const evalSDF = (px, py, pz) => {
-      let d = Infinity;
-      for (let p = 0; p < primitives.length; p++) {
-        const pr = primitives[p];
-        let dp;
-        if (pr.type === 'tapered_capsule') {
-          const abx = pr.bx - pr.ax;
-          const aby = pr.by - pr.ay;
-          const abz = pr.bz - pr.az;
-          const apx = px - pr.ax;
-          const apy = py - pr.ay;
-          const apz = pz - pr.az;
-          const abLen2 = abx * abx + aby * aby + abz * abz;
-          const h = abLen2 > 1e-9
-            ? Math.max(0, Math.min(1, (apx * abx + apy * aby + apz * abz) / abLen2))
-            : 0;
-          const qx = apx - abx * h;
-          const qy = apy - aby * h;
-          const qz = (apz - abz * h) / pr.aspect;
-          const dist = Math.sqrt(qx * qx + qy * qy + qz * qz);
-          dp = dist - (pr.rA + (pr.rB - pr.rA) * h);
-        } else {
-          const qx = (px - pr.cx) / pr.rx;
-          const qy = (py - pr.cy) / pr.ry;
-          const qz = (pz - pr.cz) / pr.rz;
-          const k0 = Math.sqrt(qx * qx + qy * qy + qz * qz);
-          if (k0 < 1e-6) {
-            dp = -Math.min(pr.rx, pr.ry, pr.rz);
-          } else {
-            const q2x = qx / pr.rx;
-            const q2y = qy / pr.ry;
-            const q2z = qz / pr.rz;
-            const k1 = Math.sqrt(q2x * q2x + q2y * q2y + q2z * q2z);
-            dp = k0 * (k0 - 1.0) / Math.max(1e-6, k1);
-          }
-        }
-
-        if (d === Infinity) {
-          d = dp;
-        } else {
-          const k = pr.smoothK;
-          const h = Math.max(k - Math.abs(d - dp), 0.0) / k;
-          d = Math.min(d, dp) - h * h * k * 0.25;
-        }
-      }
-      return d;
-    };
-
-    const sx = nx + 1;
-    const sy = ny + 1;
-    const sz = nz + 1;
-    const field = new Float32Array(sx * sy * sz);
-    const idx3 = (i, j, k) => (k * sy + j) * sx + i;
-
-    for (let k = 0; k < sz; k++) {
-      const pz = min.z + k * dz;
-      for (let j = 0; j < sy; j++) {
-        const py = min.y + j * dy;
-        for (let i = 0; i < sx; i++) {
-          const px = min.x + i * dx;
-          field[idx3(i, j, k)] = evalSDF(px, py, pz);
-        }
-      }
-      if (k % 8 === 7) await yieldFrame();
-    }
-
-    const tetraIndices = [
-      [0, 5, 1, 6],
-      [0, 1, 2, 6],
-      [0, 2, 3, 6],
-      [0, 3, 7, 6],
-      [0, 7, 4, 6],
-      [0, 4, 5, 6]
-    ];
-
-    const cornerOffsets = [
-      [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
-      [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]
-    ];
-
-    const edgeVertCache = new Map();
-    const vertices = [];
-    const indices = [];
-
-    const getEdgeVert = (gA, gB, pA, pB, vA, vB) => {
-      const key = gA < gB ? `${gA}_${gB}` : `${gB}_${gA}`;
-      const cached = edgeVertCache.get(key);
-      if (cached !== undefined) return cached;
-
-      const denom = vB - vA;
-      const t = Math.abs(denom) > 1e-9 ? THREE.MathUtils.clamp(-vA / denom, 0, 1) : 0.5;
-      const vx = pA[0] + (pB[0] - pA[0]) * t;
-      const vy = pA[1] + (pB[1] - pA[1]) * t;
-      const vz = pA[2] + (pB[2] - pA[2]) * t;
-
-      const vIdx = vertices.length / 3;
-      vertices.push(vx, vy, vz);
-      edgeVertCache.set(key, vIdx);
-      return vIdx;
-    };
-
-    const eps = Math.min(dx, dy, dz) * 0.35;
-    const emitTri = (a, b, c) => {
-      const ax = vertices[a * 3], ay = vertices[a * 3 + 1], az = vertices[a * 3 + 2];
-      const bx = vertices[b * 3], by = vertices[b * 3 + 1], bz = vertices[b * 3 + 2];
-      const cx = vertices[c * 3], cy = vertices[c * 3 + 1], cz = vertices[c * 3 + 2];
-
-      const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-      const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
-      const nxTri = e1y * e2z - e1z * e2y;
-      const nyTri = e1z * e2x - e1x * e2z;
-      const nzTri = e1x * e2y - e1y * e2x;
-
-      const mx = (ax + bx + cx) / 3;
-      const my = (ay + by + cy) / 3;
-      const mz = (az + bz + cz) / 3;
-      const gx = evalSDF(mx + eps, my, mz) - evalSDF(mx - eps, my, mz);
-      const gy = evalSDF(mx, my + eps, mz) - evalSDF(mx, my - eps, mz);
-      const gz = evalSDF(mx, my, mz + eps) - evalSDF(mx, my, mz - eps);
-
-      if (nxTri * gx + nyTri * gy + nzTri * gz >= 0) {
-        indices.push(a, b, c);
-      } else {
-        indices.push(a, c, b);
-      }
-    };
-
-    const cPos = new Array(8);
-    const cVal = new Float32Array(8);
-    const cGid = new Int32Array(8);
-
-    for (let k = 0; k < nz; k++) {
-      for (let j = 0; j < ny; j++) {
-        for (let i = 0; i < nx; i++) {
-          let allNeg = true;
-          let allPos = true;
-          for (let c = 0; c < 8; c++) {
-            const ci = i + cornerOffsets[c][0];
-            const cj = j + cornerOffsets[c][1];
-            const ck = k + cornerOffsets[c][2];
-            const gid = idx3(ci, cj, ck);
-            const val = field[gid];
-            cGid[c] = gid;
-            cVal[c] = val;
-            cPos[c] = [min.x + ci * dx, min.y + cj * dy, min.z + ck * dz];
-            if (val >= 0) allNeg = false;
-            if (val < 0) allPos = false;
-          }
-          if (allNeg || allPos) continue;
-
-          for (let t = 0; t < 6; t++) {
-            const tet = tetraIndices[t];
-            const inside = [];
-            const outside = [];
-            for (let m = 0; m < 4; m++) {
-              const id = tet[m];
-              if (cVal[id] < 0) inside.push(id);
-              else outside.push(id);
-            }
-
-            if (inside.length === 0 || inside.length === 4) continue;
-
-            if (inside.length === 1) {
-              const a = inside[0];
-              const [b, c, d] = outside;
-              const v1 = getEdgeVert(cGid[a], cGid[b], cPos[a], cPos[b], cVal[a], cVal[b]);
-              const v2 = getEdgeVert(cGid[a], cGid[c], cPos[a], cPos[c], cVal[a], cVal[c]);
-              const v3 = getEdgeVert(cGid[a], cGid[d], cPos[a], cPos[d], cVal[a], cVal[d]);
-              emitTri(v1, v2, v3);
-            } else if (inside.length === 3) {
-              const a = outside[0];
-              const [b, c, d] = inside;
-              const v1 = getEdgeVert(cGid[a], cGid[b], cPos[a], cPos[b], cVal[a], cVal[b]);
-              const v2 = getEdgeVert(cGid[a], cGid[c], cPos[a], cPos[c], cVal[a], cVal[c]);
-              const v3 = getEdgeVert(cGid[a], cGid[d], cPos[a], cPos[d], cVal[a], cVal[d]);
-              emitTri(v1, v3, v2);
-            } else if (inside.length === 2) {
-              const [a, b] = inside;
-              const [c, d] = outside;
-              const vAC = getEdgeVert(cGid[a], cGid[c], cPos[a], cPos[c], cVal[a], cVal[c]);
-              const vAD = getEdgeVert(cGid[a], cGid[d], cPos[a], cPos[d], cVal[a], cVal[d]);
-              const vBC = getEdgeVert(cGid[b], cGid[c], cPos[b], cPos[c], cVal[b], cVal[c]);
-              const vBD = getEdgeVert(cGid[b], cGid[d], cPos[b], cPos[d], cVal[b], cVal[d]);
-              emitTri(vAC, vAD, vBC);
-              emitTri(vAD, vBD, vBC);
-            }
-          }
-        }
-      }
-      if (k % 10 === 9) await yieldFrame();
-    }
+    const out = await new Promise((resolve, reject) => {
+      const id = ++this._wid;
+      const timer = setTimeout(() => {
+        this._pending.delete(id);
+        reject(new Error('SDF Web Worker timed out'));
+      }, 12000);
+      this._pending.set(id, {
+        res: (v) => { clearTimeout(timer); resolve(v); },
+        rej: (e) => { clearTimeout(timer); reject(e); }
+      });
+      this._getSDFWorker().postMessage({ id, primitives, min, max, res: 30, smoothPasses });
+    });
 
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
-    geo.setIndex(indices);
+    geo.setAttribute('position', new THREE.BufferAttribute(out.positions, 3));
+    geo.setIndex(new THREE.BufferAttribute(out.indices, 1));
+    geo.computeVertexNormals();
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
     return geo;
   }
 
@@ -637,8 +682,7 @@ export class ReconstructionEngine {
       const rIdx = u * (comp.profileRadii.length - 1);
       const r0 = Math.floor(rIdx);
       const r1 = Math.min(comp.profileRadii.length - 1, r0 + 1);
-      const frac = rIdx - r0;
-      let r = THREE.MathUtils.lerp(comp.profileRadii[r0], comp.profileRadii[r1], frac);
+      let r = THREE.MathUtils.lerp(comp.profileRadii[r0], comp.profileRadii[r1], rIdx - r0);
       if (i === 0 || i === ringSteps) r *= 0.35;
       radii.push(Math.max(0.005, r));
     }
@@ -678,11 +722,8 @@ export class ReconstructionEngine {
     const expPow = 2 / superExp;
 
     for (let i = 0; i <= ringSteps; i++) {
-      const c = points[i];
-      const n = normals[i];
-      const b = binormals[i];
-      const rx = radii[i];
-      const ry = radii[i] / aspect;
+      const c = points[i], n = normals[i], b = binormals[i];
+      const rx = radii[i], ry = radii[i] / aspect;
 
       for (let j = 0; j < radialSegs; j++) {
         const theta = (j / radialSegs) * Math.PI * 2;
@@ -697,8 +738,7 @@ export class ReconstructionEngine {
     }
 
     for (let i = 0; i < ringSteps; i++) {
-      const rowA = i * radialSegs;
-      const rowB = (i + 1) * radialSegs;
+      const rowA = i * radialSegs, rowB = (i + 1) * radialSegs;
       for (let j = 0; j < radialSegs; j++) {
         const jNext = (j + 1) % radialSegs;
         const a = rowA + j, b = rowA + jNext, c = rowB + jNext, d = rowB + j;
@@ -709,17 +749,13 @@ export class ReconstructionEngine {
     const startCenterIdx = verts.length / 3;
     const pStart = points[0].clone().addScaledVector(tangents[0], -radii[0] * 0.4);
     verts.push(pStart.x, pStart.y, pStart.z);
-    for (let j = 0; j < radialSegs; j++) {
-      tris.push(startCenterIdx, (j + 1) % radialSegs, j);
-    }
+    for (let j = 0; j < radialSegs; j++) tris.push(startCenterIdx, (j + 1) % radialSegs, j);
 
     const endCenterIdx = verts.length / 3;
     const pEnd = points[ringSteps].clone().addScaledVector(tangents[ringSteps], radii[ringSteps] * 0.4);
     verts.push(pEnd.x, pEnd.y, pEnd.z);
     const lastRow = ringSteps * radialSegs;
-    for (let j = 0; j < radialSegs; j++) {
-      tris.push(endCenterIdx, lastRow + j, lastRow + ((j + 1) % radialSegs));
-    }
+    for (let j = 0; j < radialSegs; j++) tris.push(endCenterIdx, lastRow + j, lastRow + ((j + 1) % radialSegs));
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
@@ -728,9 +764,9 @@ export class ReconstructionEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // GENERATOR 3: Profile Lathe Revolution
+  // GENERATOR 3: Profile Lathe & Hollow Shell Revolution
   // ---------------------------------------------------------------------------
-  _reconstructLathe(comp, plan = {}) {
+  _reconstructLathe(comp, plan = {}, hollowShell = false) {
     const center = new THREE.Vector3(comp.bounds.center.x, comp.bounds.center.y, comp.bounds.center.z);
     const s = comp.bounds.size;
 
@@ -739,13 +775,9 @@ export class ReconstructionEngine {
     let baseRadius = Math.max(s.x, s.z) * 0.5;
     if (comp.role === 'wheel') {
       if (s.x <= s.y && s.x <= s.z) {
-        axis = new THREE.Vector3(1, 0, 0);
-        height = s.x;
-        baseRadius = Math.max(s.y, s.z) * 0.5;
+        axis = new THREE.Vector3(1, 0, 0); height = s.x; baseRadius = Math.max(s.y, s.z) * 0.5;
       } else {
-        axis = new THREE.Vector3(0, 0, 1);
-        height = s.z;
-        baseRadius = Math.max(s.x, s.y) * 0.5;
+        axis = new THREE.Vector3(0, 0, 1); height = s.z; baseRadius = Math.max(s.x, s.y) * 0.5;
       }
     }
 
@@ -786,53 +818,35 @@ export class ReconstructionEngine {
       });
     }
 
-    const verts = [];
-    const tris = [];
     const halfH = Math.max(0.02, height * 0.5);
+    const pts2D = [];
 
     for (let i = 0; i <= profileSteps; i++) {
       const t = i / profileSteps;
       const axial = (t - 0.5) * 2 * halfH;
       const srcIdx = t * (radiiNorm.length - 1);
-      const i0 = Math.floor(srcIdx);
-      const i1 = Math.min(radiiNorm.length - 1, i0 + 1);
+      const i0 = Math.floor(srcIdx), i1 = Math.min(radiiNorm.length - 1, i0 + 1);
       const r = baseRadius * THREE.MathUtils.lerp(radiiNorm[i0], radiiNorm[i1], srcIdx - i0);
+      pts2D.push(new THREE.Vector2(Math.max(0.004, r), axial));
+    }
 
-      for (let j = 0; j < radialSegs; j++) {
-        const theta = (j / radialSegs) * Math.PI * 2;
-        const px = center.x + axis.x * axial + (uAxis.x * Math.cos(theta) + vAxis.x * Math.sin(theta)) * r;
-        const py = center.y + axis.y * axial + (uAxis.y * Math.cos(theta) + vAxis.y * Math.sin(theta)) * r;
-        const pz = center.z + axis.z * axial + (uAxis.z * Math.cos(theta) + vAxis.z * Math.sin(theta)) * r;
-        verts.push(px, py, pz);
+    if (hollowShell) {
+      const wall = Math.max(0.008, baseRadius * 0.12);
+      for (let i = profileSteps; i >= 0; i--) {
+        const p = pts2D[i];
+        pts2D.push(new THREE.Vector2(Math.max(0.002, p.x - wall), i === 0 ? p.y + wall : p.y));
       }
+      pts2D.unshift(new THREE.Vector2(0.001, -halfH));
+      pts2D.push(new THREE.Vector2(0.001, -halfH + wall));
+    } else {
+      pts2D.unshift(new THREE.Vector2(0.001, -halfH));
+      pts2D.push(new THREE.Vector2(0.001, halfH));
     }
 
-    for (let i = 0; i < profileSteps; i++) {
-      const rowA = i * radialSegs;
-      const rowB = (i + 1) * radialSegs;
-      for (let j = 0; j < radialSegs; j++) {
-        const jNext = (j + 1) % radialSegs;
-        tris.push(rowA + j, rowA + jNext, rowB + jNext);
-        tris.push(rowA + j, rowB + jNext, rowB + j);
-      }
-    }
-
-    const botIdx = verts.length / 3;
-    verts.push(center.x - axis.x * halfH, center.y - axis.y * halfH, center.z - axis.z * halfH);
-    for (let j = 0; j < radialSegs; j++) {
-      tris.push(botIdx, (j + 1) % radialSegs, j);
-    }
-
-    const topIdx = verts.length / 3;
-    verts.push(center.x + axis.x * halfH, center.y + axis.y * halfH, center.z + axis.z * halfH);
-    const topRow = profileSteps * radialSegs;
-    for (let j = 0; j < radialSegs; j++) {
-      tris.push(topIdx, topRow + j, topRow + ((j + 1) % radialSegs));
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-    geo.setIndex(tris);
+    const geo = new THREE.LatheGeometry(pts2D, radialSegs);
+    const basis = new THREE.Matrix4().makeBasis(uAxis, axis, vAxis);
+    geo.applyMatrix4(basis);
+    geo.translate(center.x, center.y, center.z);
     return geo;
   }
 
@@ -846,11 +860,9 @@ export class ReconstructionEngine {
     let normal = new THREE.Vector3(0, 0, 1);
     let depth = s.z;
     if (s.y <= s.x && s.y <= s.z) {
-      normal = new THREE.Vector3(0, 1, 0);
-      depth = s.y;
+      normal = new THREE.Vector3(0, 1, 0); depth = s.y;
     } else if (s.x <= s.y && s.x <= s.z) {
-      normal = new THREE.Vector3(1, 0, 0);
-      depth = s.x;
+      normal = new THREE.Vector3(1, 0, 0); depth = s.x;
     }
 
     const ref = Math.abs(normal.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
@@ -863,8 +875,7 @@ export class ReconstructionEngine {
       if (longest && longest.length >= 3) {
         for (let i = 0; i < longest.length; i++) {
           const d = new THREE.Vector3(longest[i].x - center.x, longest[i].y - center.y, longest[i].z - center.z);
-          const u = d.dot(uAxis);
-          const v = d.dot(vAxis);
+          const u = d.dot(uAxis), v = d.dot(vAxis);
           if (contour2D.length === 0 || Math.hypot(u - contour2D[contour2D.length - 1].x, v - contour2D[contour2D.length - 1].y) > 0.012) {
             contour2D.push(new THREE.Vector2(u, v));
           }
@@ -913,8 +924,7 @@ export class ReconstructionEngine {
   _signedArea2D(pts) {
     let area = 0;
     for (let i = 0; i < pts.length; i++) {
-      const a = pts[i];
-      const b = pts[(i + 1) % pts.length];
+      const a = pts[i], b = pts[(i + 1) % pts.length];
       area += a.x * b.y - b.x * a.y;
     }
     return area * 0.5;
@@ -1001,11 +1011,7 @@ export class ReconstructionEngine {
       const cx = weldedVerts[c * 3], cy = weldedVerts[c * 3 + 1], cz = weldedVerts[c * 3 + 2];
       const ex1 = bx - ax, ey1 = by - ay, ez1 = bz - az;
       const ex2 = cx - ax, ey2 = cy - ay, ez2 = cz - az;
-      const area2 = Math.hypot(
-        ey1 * ez2 - ez1 * ey2,
-        ez1 * ex2 - ex1 * ez2,
-        ex1 * ey2 - ey1 * ex2
-      );
+      const area2 = Math.hypot(ey1 * ez2 - ez1 * ey2, ez1 * ex2 - ex1 * ez2, ex1 * ey2 - ey1 * ex2);
       if (area2 < 1e-10) continue;
 
       cleanIndices.push(a, b, c);
