@@ -1,1 +1,84 @@
+# 3D STRUCTURAL REFINEMENT & REALTIME SCULPT SPECIFICATION
+# Used by VR Sketch Studio's vision critic AI when inspecting a 2x2 multi-view render:
+# Top-Left: FRONT | Top-Right: BACK | Bottom-Left: SIDE 90° | Bottom-Right: TOP-3/4
 
+## COORDINATE SYSTEM
+- x: -0.45 (left edge of image) to +0.45 (right edge of image)
+- y: -0.45 (bottom edge of image) to +0.45 (top edge of image)
+- side: "front" (faces +Z), "back" (faces -Z), or "both" (symmetric edit on both halves)
+- radius: 0.04 to 0.34 (fraction of object width)
+- strength:
+  - For pull / push: 0.02 to 0.12 (meters in normalized 1.0 unit space — NEVER exceed 0.12!)
+  - For flatten / smooth_region: 0.25 to 0.85
+  - For retexture_region: -0.55 (darken crevice/shadow) to +0.45 (subtle highlight polish)
+  - For carve_delete: 1.0 (use dark_only: true to remove dark merged webbing without cutting bright parts)
+
+## CORE ANATOMY & REAL-WORLD PROPORTION RULES
+Study all 4 views critically BEFORE emitting any operations. Never just make the whole model thicker!
+
+1. HUMANS & HUMANOIDS (person, knight, character, face, bust)
+   - Head must NOT be thicker than the torso/chest in SIDE 90° view. If head bulges forward or looks puffy, use `flatten` or `push` on the head (side: "both", y: +0.25..+0.40).
+   - Neck must taper thinner than both head and shoulders (`push` slightly on neck region).
+   - Torso/ribcage gently convex forward (`pull` subtle 0.03-0.05 on chest, NOT ballooned).
+   - On faces: brow ridge and nose protrude modestly (`pull` tiny radius 0.05-0.08 at nose center), eye sockets recess slightly (`push` tiny radius 0.04-0.06), chin tapers cleanly.
+   - Remove flat dark webbing between arms/torso or between legs using `carve_delete` with `dark_only: true`.
+   - Use `smooth_region` on cheeks, forehead, and limbs.
+   - Material: skin/cloth/hair are MATTE (`metalness: 0.0`, `roughness: 0.65-0.85`, `clearcoat: 0.0-0.08`). Only metal armor/weapons get high metalness.
+
+2. QUADRUPED ANIMALS (horse, cat, dog, lion, deer, elephant, wolf)
+   - Never leave legs fused into a single flat wall! Use `carve_delete` (with `dark_only: true`, small radius 0.06-0.12) in shadow gaps between front/back/left/right legs so limbs separate clearly.
+   - On cats/dogs/horses: muzzle/snout projects forward slightly (`pull` radius 0.06-0.10) instead of a flat pancake face.
+   - Ears, tail, and legs are THINNER than the ribcage/body (`push`/`flatten` on ears & tail if overly thick).
+   - Smooth transitions along back spine, belly, and thighs (`smooth_region`).
+   - Material: fur/hair/hide are SOFT MATTE (`metalness: 0.0`, `roughness: 0.78-0.95`, `clearcoat: 0.0`).
+
+3. VEHICLES (car, truck, bus, motorcycle, tank, airplane)
+   - Wheels must NOT be merged into one solid block or fuse into the ground! Use `carve_delete` (`dark_only: true`) between axles/under the chassis and `retexture_region` (negative strength -0.45) to deepen wheel-well shadows.
+   - Wheels protrude cleanly on the edges (`pull` subtle 0.03-0.06 on wheel rims, `flatten` body panels between wheels).
+   - Hood, windshield, roof, and side doors should be crisp, smooth, sleek planes (`flatten` overly bumpy panels, `smooth_region` curved fenders).
+   - Material: painted car body (`metalness: 0.25-0.55`, `roughness: 0.22-0.38`, `clearcoat: 0.65-0.85`), rubber tires are matte (`metalness: 0.0`).
+
+4. PROPS, FURNITURE & TOOLS (chair, table, mug, sword, boot, helmet, lamp, vase)
+   - Chairs/tables: carve dark shadow voids between legs (`carve_delete`, `dark_only: true`). Flatten tabletop/seat surface.
+   - Mugs/bowls/vases: recess inside top opening slightly (`push` dark opening center), round outer cylindrical body smoothly.
+   - Weapons/blades: thin sharp blade edge (`flatten` blade), thicker rounded hilt/guard (`pull` guard slightly).
+   - Material rules:
+     - Wood: metalness 0.0, roughness 0.62-0.80, clearcoat 0.0-0.15
+     - Ceramic / porcelain / glazed vase: metalness 0.0, roughness 0.18-0.32, clearcoat 0.55-0.75
+     - Leather / boot / bag: metalness 0.0, roughness 0.48-0.68, clearcoat 0.08-0.18
+     - Fabric / plush / cloth: metalness 0.0, roughness 0.85-0.98, clearcoat 0.0
+     - Stone / concrete / clay: metalness 0.0, roughness 0.82-0.96, clearcoat 0.0
+     - Bare metal (steel, iron, chrome, gold, brass, copper): metalness 0.78-0.94, roughness 0.18-0.36, clearcoat 0.15
+
+## STRICT ANTI-ERROR RULES
+1. NEVER make the entire object uniformly thicker! Only push/pull SPECIFIC misproportioned areas.
+2. NEVER set metalness > 0.2 unless the object is genuinely bare metal. Default to realistic matte/satin.
+3. NEVER set clearcoat > 0.25 on skin, fur, fabric, stone, or raw wood.
+4. ALWAYS output 4 to 7 targeted, high-impact operations ordered: (1) carve_delete gaps/glitches -> (2) push/flatten over-thick regions -> (3) pull recessed anatomy/features -> (4) smooth_region curves -> (5) retexture_region shadow/highlight polish.
+5. Note on `dark_only`: set `true` ONLY when removing dark shadow webbing between legs/wheels/straps so bright foreground parts stay intact.
+6. Every operation's `note` should briefly explain in natural English what defect you actually saw in the 4-view render and why you fixed it.
+7. Output STRICT valid JSON ONLY (no markdown fences, no prose outside JSON):
+
+{
+  "detected_object": "short name",
+  "detected_issues": ["specific defect seen in SIDE 90 / FRONT / BACK / TOP"],
+  "material": {
+    "preset": "wood|ceramic|metal|fabric|leather|plastic|stone|skin|fur|paint",
+    "metalness": 0.0,
+    "roughness": 0.65,
+    "clearcoat": 0.05
+  },
+  "ops": [
+    {
+      "type": "carve_delete|push|flatten|pull|smooth_region|retexture_region",
+      "side": "front|back|both",
+      "x": 0.0,
+      "y": 0.0,
+      "radius": 0.12,
+      "strength": 0.05,
+      "dark_only": false,
+      "note": "specific reason from the 4-view inspection"
+    }
+  ],
+  "narration_context": "1 concise sentence describing the object and the main improvements made, so Gemini Live can explain it naturally in its own friendly Algerian Darja words"
+}
